@@ -10,8 +10,14 @@ import (
 
 func testConfig(t *testing.T) config.Config {
 	t.Helper()
+	// Keep the runtime directory inside the test sandbox: the ambient
+	// XDG_RUNTIME_DIR may not exist (CI) or may hold a live daemon socket.
+	t.Setenv("JUMPOVER_RUNTIME_DIR", t.TempDir())
 	cfg, err := config.New(t.TempDir())
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Prepare(); err != nil {
 		t.Fatal(err)
 	}
 	return cfg
