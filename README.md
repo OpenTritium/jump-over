@@ -119,10 +119,51 @@ jump fs rm s_example /build.saved.tar --confirm
 
 ## Agent 接入
 
+### 运行与目录
+
+CLI、MCP 与宿主 agent 共用同一个本地 daemon；状态与运行文件按 XDG 目录约定分离：
+
+| 内容 | 路径 |
+| --- | --- |
+| 状态（数据库、凭据、known_hosts、兜底日志） | `$XDG_STATE_HOME/jumpover`（默认 `~/.local/state/jumpover`） |
+| 运行文件（控制 socket、启动锁） | `$XDG_RUNTIME_DIR/jumpover` |
+| 覆盖目录 | `JUMPOVER_STATE_DIR`、`JUMPOVER_RUNTIME_DIR` 或根参数 `--state-dir` |
+
+推荐由 systemd user unit 管理宿主 daemon（socket 激活，日志进 journal）：
+
+```sh
+just units                                            # 安装并启动 jumpover-daemon.socket
+systemctl --user status jumpover-daemon.socket        # 查看状态
+journalctl --user -u jumpover-daemon.service -f       # 查看日志
+```
+
+未安装 unit 时，CLI 与 MCP 会在首次调用时自动拉起前台 daemon；安装后优先通过 `systemctl --user start jumpover-daemon.socket` 按需启动。
+
+### 统一入口
+
 可执行命令的 agent 使用 CLI：默认输出 JSON，`watch` 输出 NDJSON。支持 MCP 的 agent 使用统一的 stdio 入口：
 
 ```sh
 jump mcp serve
+```
+
+沙箱（如 Flatpak 应用）内通过宿主入口连接同一 daemon，沙箱内外共用会话：
+
+```sh
+flatpak-spawn --host jump mcp serve
+```
+
+在沙箱宿主（如 Magpie）的 MCP 配置中固定两个目录变量，避免继承沙箱内路径：
+
+```json
+{
+  "command": "flatpak-spawn",
+  "args": ["--host", "jump", "mcp", "serve"],
+  "env": {
+    "JUMPOVER_STATE_DIR": "/home/USER/.local/state/jumpover",
+    "JUMPOVER_RUNTIME_DIR": "/run/user/UID"
+  }
+}
 ```
 
 所有宿主共用 daemon 的 session 和操作状态。主动提醒通过 `watch` 接入宿主的后台通知能力；收到协议通知是否能唤醒模型由宿主决定。基础工作流始终可通过 `read`、`wait` 恢复。

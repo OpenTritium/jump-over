@@ -27,7 +27,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 	if err := cfg.Prepare(); err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(filepath.Join(cfg.Dir, "startup.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := os.OpenFile(filepath.Join(cfg.RuntimeDir, "startup.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("open daemon startup lock: %w", err)
 	}
@@ -81,17 +81,20 @@ func Run(ctx context.Context, cfg config.Config) error {
 			slog.Error("close remote sessions", "error", err)
 		}
 	}()
-	if err := os.Remove(cfg.Socket); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove stale daemon socket: %w", err)
-	}
-	var listenConfig net.ListenConfig
-	listener, err := listenConfig.Listen(ctx, "unix", cfg.Socket)
+	// The systemd socket unit owns the socket path when activated; the
+	// daemon must not unlink it then.
+	listener, activated, err := listen(ctx, cfg)
 	if err != nil {
-		return fmt.Errorf("listen on daemon socket: %w", err)
+		return err
 	}
-	defer func() { _ = listener.Close(); _ = os.Remove(cfg.Socket) }()
-	if err := os.Chmod(cfg.Socket, 0o600); err != nil {
-		return fmt.Errorf("protect daemon socket: %w", err)
+	defer func() { _ = listener.Close() }()
+	if !activated {
+		if err := os.Remove(cfg.Socket); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove stale daemon socket: %w", err)
+		}
+		if err := os.Chmod(cfg.Socket, 0o600); err != nil {
+			return fmt.Errorf("protect daemon socket: %w", err)
+		}
 	}
 	handler := &server{engine: executor, gateway: gateway}
 	httpServer := &http.Server{Handler: handler.routes(), ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 16 << 10, BaseContext: func(net.Listener) context.Context { return lifetime }}
@@ -110,6 +113,10 @@ func Run(ctx context.Context, cfg config.Config) error {
 	if err := notifyReady(); err != nil {
 		_ = httpServer.Close()
 		return err
+	}
+	if err := sdNotify("READY=1"); err != nil {
+		_ = httpServer.Close()
+		return fmt.Errorf("notify service manager: %w", err)
 	}
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
 		_ = httpServer.Close()
@@ -137,6 +144,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 	}
 }
 
+// notifyReady reports readiness over the auto-spawn readiness pipe when set.
 func notifyReady() error {
 	value := os.Getenv("JUMPOVER_READY_FD")
 	if value == "" {
@@ -150,4 +158,51 @@ func notifyReady() error {
 	defer func() { _ = file.Close() }()
 	_, err = io.WriteString(file, "ready\n")
 	return err
+}
+
+// listen returns the socket-activated listener when the service manager
+// passed one (LISTEN_FDS), otherwise binds the configured socket path.
+func listen(ctx context.Context, cfg config.Config) (net.Listener, bool, error) {
+	pid, err := strconv.ParseUint(os.Getenv("LISTEN_PID"), 10, 0)
+	if err != nil || pid != uint64(os.Getpid()) {
+		var listenConfig net.ListenConfig
+		listener, err := listenConfig.Listen(ctx, "unix", cfg.Socket)
+		if err != nil {
+			return nil, false, fmt.Errorf("listen on daemon socket: %w", err)
+		}
+		return listener, false, nil
+	}
+	fds, err := strconv.ParseUint(os.Getenv("LISTEN_FDS"), 10, 0)
+	if err != nil || fds < 1 {
+		return nil, false, model.Errorf("INVALID_ARGUMENT", "socket activation without a listening descriptor")
+	}
+	// Consume the descriptors so children do not inherit them silently.
+	file := os.NewFile(3, "daemon-activated-socket")
+	listener, err := net.FileListener(file)
+	if err != nil {
+		return nil, false, fmt.Errorf("use activated daemon socket: %w", err)
+	}
+	_ = file.Close()
+	for fd := 3; fd < int(fds)+3; fd++ {
+		_ = syscall.Close(fd)
+	}
+	os.Unsetenv("LISTEN_PID")
+	os.Unsetenv("LISTEN_FDS")
+	os.Unsetenv("LISTEN_FDNAMES")
+	return listener, true, nil
+}
+
+// sdNotify sends one state line to the service manager notify socket.
+func sdNotify(state string) error {
+	address := os.Getenv("NOTIFY_SOCKET")
+	if address == "" {
+		return nil
+	}
+	connection, dialErr := (&net.Dialer{}).DialContext(context.Background(), "unixgram", address)
+	if dialErr != nil {
+		return dialErr
+	}
+	defer func() { _ = connection.Close() }()
+	_, writeErr := connection.Write([]byte(state))
+	return writeErr
 }

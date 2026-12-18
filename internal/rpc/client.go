@@ -92,6 +92,11 @@ func (c *Client) Ensure(ctx context.Context) error {
 	if err := c.cfg.Prepare(); err != nil {
 		return err
 	}
+	if c.startSocketUnit(ctx) {
+		if err := c.Call(ctx, http.MethodGet, "/v1/health", nil, &health); err == nil && health.Version == model.Version {
+			return nil
+		}
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("find current executable: %w", err)
@@ -107,7 +112,9 @@ func (c *Client) Ensure(ctx context.Context) error {
 	}
 	defer func() { _ = readyReader.Close() }()
 	command := exec.CommandContext(context.WithoutCancel(ctx), executable, "--state-dir", c.cfg.Dir, "daemon")
-	command.Env = append(os.Environ(), "JUMPOVER_READY_FD=3")
+	// Pin both directories so the spawned daemon serves exactly the socket
+	// this client resolved, regardless of the ambient environment.
+	command.Env = append(os.Environ(), "JUMPOVER_READY_FD=3", "JUMPOVER_STATE_DIR="+c.cfg.Dir, "JUMPOVER_RUNTIME_DIR="+c.cfg.RuntimeDir)
 	command.ExtraFiles = []*os.File{readyWriter}
 	command.Stdout = logFile
 	command.Stderr = logFile
@@ -137,6 +144,15 @@ func (c *Client) Ensure(ctx context.Context) error {
 		}
 	}
 	return c.Call(ctx, http.MethodGet, "/v1/health", nil, &health)
+}
+
+// startSocketUnit asks the user service manager to start the socket unit and
+// reports whether the manager accepted the request at all.
+func (c *Client) startSocketUnit(ctx context.Context) bool {
+	startContext, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	start := exec.CommandContext(startContext, "systemctl", "--user", "start", "jumpover-daemon.socket")
+	return start.Run() == nil
 }
 
 func (c *Client) Watch(ctx context.Context, sessionID string, after uint64, callback func(model.Event) error) error {
