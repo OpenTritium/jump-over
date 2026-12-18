@@ -1,0 +1,405 @@
+package jms
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/zalando/go-keyring"
+
+	"github.com/OpenTritium/jump-over/internal/config"
+	"github.com/OpenTritium/jump-over/internal/model"
+)
+
+type memorySecrets struct {
+	mu      sync.Mutex
+	values  map[string]string
+	failure error
+}
+
+func (s *memorySecrets) Get(service, user string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failure != nil {
+		return "", s.failure
+	}
+	value, ok := s.values[service+user]
+	if !ok {
+		return "", keyring.ErrNotFound
+	}
+	return value, nil
+}
+
+func (s *memorySecrets) Set(service, user, value string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failure != nil {
+		return s.failure
+	}
+	s.values[service+user] = value
+	return nil
+}
+
+func (s *memorySecrets) Delete(service, user string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.values, service+user)
+	return nil
+}
+
+type loginFixture struct {
+	server    *httptest.Server
+	private   *rsa.PrivateKey
+	password  string
+	valid     atomic.Bool
+	reject    atomic.Bool
+	mfa       bool
+	logins    atomic.Int32
+	probes    atomic.Int32
+	ambiguous bool
+}
+
+func newLoginFixture(t *testing.T, mfa bool) *loginFixture {
+	t.Helper()
+	private, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := &loginFixture{private: private, password: "fixture-password-only", mfa: mfa}
+	fixture.server = httptest.NewServer(http.HandlerFunc(fixture.serve))
+	t.Cleanup(fixture.server.Close)
+	return fixture
+}
+
+func (f *loginFixture) decrypt(encoded string) (string, error) {
+	wrapped, ciphertext, ok := strings.Cut(encoded, ":")
+	if !ok {
+		return "", errors.New("password was not encrypted")
+	}
+	keyCipher, err := base64.StdEncoding.DecodeString(wrapped)
+	if err != nil {
+		return "", err
+	}
+	key := make([]byte, aes.BlockSize)
+	// Decode the server's PKCS#1 v1.5 wire format; SA1019 is scoped in .golangci.yml.
+	err = rsa.DecryptPKCS1v15SessionKey(rand.Reader, f.private, keyCipher, key)
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	data, err := base64.StdEncoding.DecodeString(ciphertext)
+	if err != nil || len(data)%aes.BlockSize != 0 {
+		return "", errors.New("invalid encrypted password")
+	}
+	for offset := 0; offset < len(data); offset += aes.BlockSize {
+		block.Decrypt(data[offset:offset+aes.BlockSize], data[offset:offset+aes.BlockSize])
+	}
+	return string(bytes.TrimRight(data, "\x00")), nil
+}
+
+func (f *loginFixture) serve(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case loginPath:
+		if r.Method == http.MethodGet {
+			der, _ := x509.MarshalPKIXPublicKey(&f.private.PublicKey)
+			public := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+			http.SetCookie(w, &http.Cookie{Name: "jms_public_key", Value: public, Path: "/"})
+			http.SetCookie(w, &http.Cookie{Name: "jms_csrftoken", Value: "csrf-fixture", Path: "/"})
+			_, _ = fmt.Fprint(w, `<form><input name="csrfmiddlewaretoken" value="csrf-fixture"></form>`)
+			return
+		}
+		f.logins.Add(1)
+		if err := r.ParseForm(); err != nil {
+			w.WriteHeader(400)
+			return
+		}
+		password, err := f.decrypt(r.Form.Get("password"))
+		if err != nil || password != f.password || r.Form.Get("username") != "alice" || r.Form.Get("csrfmiddlewaretoken") != "csrf-fixture" || f.reject.Load() {
+			w.WriteHeader(200)
+			_, _ = fmt.Fprint(w, "rejected")
+			return
+		}
+		if f.mfa {
+			http.Redirect(w, r, mfaPath, http.StatusFound)
+		} else {
+			http.Redirect(w, r, "/core/auth/login/guard/", http.StatusFound)
+		}
+	case mfaPath:
+		if r.Method == http.MethodGet {
+			_, _ = fmt.Fprint(w, `<select><option value="otp">OTP</option></select>`)
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			w.WriteHeader(400)
+			return
+		}
+		if r.Form.Get("code") != "123456" {
+			w.WriteHeader(200)
+			return
+		}
+		http.Redirect(w, r, "/core/auth/login/guard/", http.StatusFound)
+	case "/core/auth/login/guard/":
+		f.valid.Store(true)
+		http.SetCookie(w, &http.Cookie{Name: "jms_sessionid", Value: "session-fixture", Path: "/", Expires: time.Now().Add(24 * time.Hour), HttpOnly: true})
+		http.Redirect(w, r, "/luna/", http.StatusFound)
+	case sessionPath:
+		f.probes.Add(1)
+		cookie, err := r.Cookie("jms_sessionid")
+		if err != nil || cookie.Value != "session-fixture" || !f.valid.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"ok":true}`)
+	case profilePath:
+		if !f.valid.Load() && r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"username":"alice"}`)
+	case "/api/v1/perms/users/self/assets/":
+		assets := []model.Asset{{ID: "one", Name: "server", Address: "127.0.0.1"}}
+		if f.ambiguous {
+			assets = []model.Asset{{ID: "one", Name: "same", Address: "1"}, {ID: "two", Name: "same", Address: "2"}}
+		}
+		search := strings.ToLower(r.URL.Query().Get("search"))
+		matches := assets[:0]
+		for _, asset := range assets {
+			if strings.Contains(strings.ToLower(asset.Name), search) || strings.Contains(strings.ToLower(asset.Address), search) {
+				matches = append(matches, asset)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"count": len(matches), "results": matches})
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func authManager(t *testing.T, fixture *loginFixture) (*Manager, *memorySecrets) {
+	t.Helper()
+	cfg, err := config.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	secrets := &memorySecrets{values: make(map[string]string)}
+	manager, err := newManager(cfg, secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return manager, secrets
+}
+
+func fixtureLogin(t *testing.T, m *Manager, f *loginFixture, remember bool) model.AuthStatus {
+	t.Helper()
+	status, err := m.Login(t.Context(), model.LoginRequest{Profile: "default", BaseURL: f.server.URL + "/", Username: "alice", Password: f.password, Remember: remember})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return status
+}
+
+func TestPasswordLoginAndServerSideExpiryRecovery(t *testing.T) {
+	fixture := newLoginFixture(t, false)
+	manager, _ := authManager(t, fixture)
+	status := fixtureLogin(t, manager, fixture, true)
+	if !status.WebAuthenticated || !status.Remembered {
+		t.Fatalf("login not verified: %+v", status)
+	}
+	data, err := os.ReadFile(filepath.Join(manager.cfg.Dir, "auth-default.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte(fixture.password)) {
+		t.Fatal("password persisted outside keyring")
+	}
+	p, _ := manager.get("default")
+	p.mu.Lock()
+	p.verified = time.Time{}
+	p.mu.Unlock()
+	fixture.valid.Store(false)
+	status, err = manager.Status(t.Context(), "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.WebAuthenticated || fixture.logins.Load() != 2 {
+		t.Fatalf("future cookie expiry hid server invalidation: %+v logins=%d", status, fixture.logins.Load())
+	}
+}
+
+func TestConcurrentRenewalPerformsOneLogin(t *testing.T) {
+	fixture := newLoginFixture(t, false)
+	manager, _ := authManager(t, fixture)
+	fixtureLogin(t, manager, fixture, true)
+	p, _ := manager.get("default")
+	p.mu.Lock()
+	p.verified = time.Time{}
+	p.mu.Unlock()
+	fixture.valid.Store(false)
+	var workers sync.WaitGroup
+	failures := make(chan error, 16)
+	for range 16 {
+		workers.Go(func() { p.mu.Lock(); err := manager.ensureWebLocked(t.Context(), p); p.mu.Unlock(); failures <- err })
+	}
+	workers.Wait()
+	close(failures)
+	for err := range failures {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fixture.logins.Load() != 2 {
+		t.Fatalf("concurrent callers caused repeated logins: %d", fixture.logins.Load())
+	}
+}
+
+func TestRejectedSavedPasswordStopsAutomaticLogin(t *testing.T) {
+	fixture := newLoginFixture(t, false)
+	manager, _ := authManager(t, fixture)
+	fixtureLogin(t, manager, fixture, true)
+	p, _ := manager.get("default")
+	p.mu.Lock()
+	p.verified = time.Time{}
+	p.mu.Unlock()
+	fixture.valid.Store(false)
+	fixture.reject.Store(true)
+	for range 4 {
+		p.mu.Lock()
+		err := manager.ensureWebLocked(t.Context(), p)
+		p.mu.Unlock()
+		if err == nil {
+			t.Fatal("rejected credentials reported success")
+		}
+	}
+	if fixture.logins.Load() != 2 {
+		t.Fatalf("bad password kept retrying: %d", fixture.logins.Load())
+	}
+}
+
+func TestMFAContinuesPendingLogin(t *testing.T) {
+	fixture := newLoginFixture(t, true)
+	manager, _ := authManager(t, fixture)
+	status := fixtureLogin(t, manager, fixture, true)
+	if status.State != "needs_input" || status.NeedsInput != "mfa" {
+		t.Fatalf("MFA challenge lost: %+v", status)
+	}
+	status, err := manager.Login(t.Context(), model.LoginRequest{Profile: "default", MFAType: "otp", MFACode: "123456"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.WebAuthenticated || fixture.logins.Load() != 1 {
+		t.Fatalf("MFA restarted password authentication: %+v", status)
+	}
+}
+
+func TestKeyringFailureDoesNotWritePassword(t *testing.T) {
+	fixture := newLoginFixture(t, false)
+	manager, secrets := authManager(t, fixture)
+	secrets.failure = errors.New("credential store locked")
+	_, err := manager.Login(t.Context(), model.LoginRequest{BaseURL: fixture.server.URL, Username: "alice", Password: fixture.password, Remember: true})
+	var failure *model.Error
+	if !errors.As(err, &failure) || failure.Code != "KEYRING_UNAVAILABLE" {
+		t.Fatalf("keyring failure was hidden: %v", err)
+	}
+	data, readErr := os.ReadFile(filepath.Join(manager.cfg.Dir, "auth-default.json"))
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if bytes.Contains(data, []byte(fixture.password)) {
+		t.Fatal("plaintext password fallback")
+	}
+}
+
+func TestLegacyTimestampAndAmbiguousAssets(t *testing.T) {
+	fixture := newLoginFixture(t, false)
+	fixture.ambiguous = true
+	manager, _ := authManager(t, fixture)
+	legacy := map[string]any{"base_url": fixture.server.URL, "access_key_id": "fixture-id", "access_key_secret": "fixture-secret", "cookies": []map[string]any{{"name": "jms_sessionid", "value": "expired", "domain": "127.0.0.1", "path": "/", "expires": float64(time.Now().Add(time.Hour).Unix())}}}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "legacy.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status, err := manager.ImportLegacy(t.Context(), "default", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.WebAuthenticated || !status.APIAuthenticated || status.State != "api_only" {
+		t.Fatalf("API and web authentication were conflated: %+v", status)
+	}
+	_, err = manager.Resolve(t.Context(), model.OpenRequest{Profile: "default", Asset: "same"})
+	var failure *model.Error
+	if !errors.As(err, &failure) || failure.Code != "AMBIGUOUS_TARGET" {
+		t.Fatalf("ambiguous target was guessed: %v", err)
+	}
+	_, err = manager.ImportLegacy(t.Context(), "default", path)
+	if !errors.As(err, &failure) || failure.Code != "PROFILE_CONFLICT" {
+		t.Fatalf("existing profile overwritten: %v", err)
+	}
+}
+
+func TestAssetsSearchFiltersNamesAndAddresses(t *testing.T) {
+	fixture := newLoginFixture(t, false)
+	manager, _ := authManager(t, fixture)
+	fixtureLogin(t, manager, fixture, false)
+	for _, test := range []struct {
+		name   string
+		search string
+		count  int
+	}{
+		{name: "all", count: 1},
+		{name: "name", search: "serv", count: 1},
+		{name: "address", search: "127.0", count: 1},
+		{name: "case insensitive", search: "SERVER", count: 1},
+		{name: "no match", search: "missing", count: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assets, err := manager.Assets(t.Context(), "default", test.search)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(assets) != test.count {
+				t.Fatalf("search %q returned unrelated assets: %+v", test.search, assets)
+			}
+		})
+	}
+}
+
+func TestNetworkFailureDoesNotTriggerPasswordAttempts(t *testing.T) {
+	fixture := newLoginFixture(t, false)
+	manager, _ := authManager(t, fixture)
+	fixtureLogin(t, manager, fixture, true)
+	p, _ := manager.get("default")
+	p.mu.Lock()
+	p.verified = time.Time{}
+	p.mu.Unlock()
+	fixture.server.Close()
+	p.mu.Lock()
+	err := manager.ensureWebLocked(context.Background(), p)
+	p.mu.Unlock()
+	var failure *model.Error
+	if !errors.As(err, &failure) || failure.Code != "NETWORK_ERROR" || fixture.logins.Load() != 1 {
+		t.Fatalf("network outage became a password failure: %v", err)
+	}
+}

@@ -1,0 +1,56 @@
+version: "2"
+
+run:
+  timeout: 3m
+  go: "1.27.5"
+  modules-download-mode: readonly
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - durationcheck
+    - errname
+    - errorlint
+    - makezero
+    - nilerr
+    - noctx
+    - staticcheck
+    - unconvert
+    - wastedassign
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
+  exclusions:
+    presets:
+      - comments
+      - std-error-handling
+      - common-false-positives
+    rules:
+      # JumpServer's login wire protocol requires PKCS#1 v1.5; OAEP is incompatible.
+      - path: '^internal/jms/crypto\.go$'
+        linters:
+          - staticcheck
+        text: '^SA1019: (crypto/)?rsa\.EncryptPKCS1v15 '
+        source: 'rsa\.EncryptPKCS1v15\('
+      - path: '^internal/jms/jms_test\.go$'
+        linters:
+          - staticcheck
+        text: '^SA1019: (crypto/)?rsa\.DecryptPKCS1v15SessionKey '
+        source: 'rsa\.DecryptPKCS1v15SessionKey\('
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    gofumpt:
+      extra:
+        group-params: true
+        clothe-returns: true
+    goimports:
+      local-prefixes:
+        - github.com/OpenTritium/jump-over

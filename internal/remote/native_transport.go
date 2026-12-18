@@ -1,0 +1,457 @@
+package remote
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
+
+	"github.com/OpenTritium/jump-over/internal/model"
+)
+
+// nativeTerminal adapts one SSH session channel with PTY to model.Terminal.
+// The connection outlives OpenTerminal's caller context: after the handshake
+// succeeds nothing references that context anymore.
+type nativeTerminal struct {
+	endpoint *sshEndpoint
+	session  *ssh.Session
+	stdin    io.WriteCloser
+	output   *io.PipeReader
+	sink     *io.PipeWriter
+	once     sync.Once
+	mu       sync.Mutex
+	closed   bool
+}
+
+// openNativeTerminal dials the gateway and requests an interactive PTY shell.
+func (f *Factory) openNativeTerminal(ctx context.Context, target model.Target, columns, rows int) (model.Terminal, error) {
+	endpoint, err := f.dialSSH(ctx, target, "ssh", "ssh_client")
+	if err != nil {
+		return nil, err
+	}
+	session, err := endpoint.client.NewSession()
+	if err != nil {
+		endpoint.teardown()
+		return nil, fmt.Errorf("open native shell session: %w", err)
+	}
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		_ = session.Close()
+		endpoint.teardown()
+		return nil, fmt.Errorf("open native shell stdin: %w", err)
+	}
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		_ = session.Close()
+		endpoint.teardown()
+		return nil, fmt.Errorf("open native shell stdout: %w", err)
+	}
+	stderr, err := session.StderrPipe()
+	if err != nil {
+		_ = session.Close()
+		endpoint.teardown()
+		return nil, fmt.Errorf("open native shell stderr: %w", err)
+	}
+	if err := session.RequestPty("xterm-256color", rows, columns, ssh.TerminalModes{
+		ssh.TTY_OP_ISPEED: 115200,
+		ssh.TTY_OP_OSPEED: 115200,
+	}); err != nil {
+		_ = session.Close()
+		endpoint.teardown()
+		return nil, fmt.Errorf("request native PTY: %w", err)
+	}
+	output, sink := io.Pipe()
+	terminal := &nativeTerminal{endpoint: endpoint, session: session, stdin: stdin, output: output, sink: sink}
+	var pumps sync.WaitGroup
+	for _, source := range [2]io.Reader{stdout, stderr} {
+		pumps.Go(func() { _, _ = io.Copy(sink, source) })
+	}
+	go func() { pumps.Wait(); _ = sink.Close() }()
+	if err := session.Shell(); err != nil {
+		_ = terminal.Close()
+		return nil, fmt.Errorf("start native shell: %w", err)
+	}
+	return terminal, nil
+}
+
+// Read drains both SSH output streams concurrently; producer writes apply
+// backpressure, and a remotely closed channel produces EOF after queued bytes.
+func (t *nativeTerminal) Read(data []byte) (int, error) {
+	count, err := t.output.Read(data)
+	if errors.Is(err, io.ErrClosedPipe) {
+		err = io.EOF
+	}
+	return count, err
+}
+
+// Write sends bytes to the shell stdin without interleaving partial writes.
+func (t *nativeTerminal) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	closed := t.closed
+	t.mu.Unlock()
+	if closed {
+		return 0, errors.New("native terminal closed")
+	}
+	written := 0
+	for written < len(p) {
+		count, err := t.stdin.Write(p[written:])
+		written += count
+		if err != nil {
+			return written, fmt.Errorf("write native shell stdin: %w", err)
+		}
+	}
+	return written, nil
+}
+
+// Resize updates the PTY dimensions, then forwards SIGWINCH so the shell and
+// running programs observe the new size.
+func (t *nativeTerminal) Resize(columns, rows int) error {
+	if columns < 1 || rows < 1 || columns > 1000 || rows > 1000 {
+		return model.Errorf("INVALID_ARGUMENT", "terminal dimensions must be between 1 and 1000")
+	}
+	t.mu.Lock()
+	closed := t.closed
+	t.mu.Unlock()
+	if closed {
+		return errors.New("native terminal closed")
+	}
+	if err := t.session.WindowChange(rows, columns); err != nil {
+		return fmt.Errorf("resize native terminal: %w", err)
+	}
+	return nil
+}
+
+// Transport identifies the channel for the session snapshot.
+func (t *nativeTerminal) Transport() string { return transportLabelNative }
+
+// Close stops the shell, drops the connection, and expires the connection
+// token. 404 responses during expiry are success: the token was consumed.
+func (t *nativeTerminal) Close() error {
+	t.once.Do(func() {
+		t.mu.Lock()
+		t.closed = true
+		t.mu.Unlock()
+		_ = t.output.Close()
+		_ = t.sink.Close()
+		_ = t.stdin.Close()
+		_ = t.session.Close()
+		_ = t.endpoint.client.Close()
+		t.endpoint.expire(t.endpoint.conn)
+	})
+	return nil
+}
+
+func (n *nativeFiles) Close() error {
+	var result error
+	n.once.Do(func() {
+		result = n.client.Close()
+		_ = n.endpoint.client.Close()
+		n.endpoint.expire(n.endpoint.conn)
+	})
+	return result
+}
+
+// nativeFiles implements model.Files over the native SFTP subsystem.
+type nativeFiles struct {
+	endpoint  *sshEndpoint
+	client    *sftp.Client
+	once      sync.Once
+	transport string
+}
+
+// openNativeFiles starts the SFTP subsystem with its own connection token so
+// file identity stays bound to the login account, not the shell user.
+func (f *Factory) openNativeFiles(ctx context.Context, target model.Target) (model.Files, error) {
+	endpoint, err := f.dialSSH(ctx, target, "sftp", "sftp_client")
+	if err != nil {
+		return nil, err
+	}
+	client, err := sftp.NewClient(endpoint.client)
+	if err != nil {
+		endpoint.teardown()
+		return nil, fmt.Errorf("start native SFTP subsystem: %w", scrubError(err))
+	}
+	return &nativeFiles{endpoint: endpoint, client: client, transport: transportLabelNative}, nil
+}
+
+func (n *nativeFiles) Transport() string { return n.transport }
+
+// List returns entries of a directory inside the SFTP virtual root.
+func (n *nativeFiles) List(ctx context.Context, raw string) ([]model.FileInfo, error) {
+	cleaned, err := cleanRemotePath(raw)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := n.client.ReadDirContext(ctx, cleaned)
+	if err != nil {
+		return nil, convertSFTPError("list", cleaned, err)
+	}
+	files := make([]model.FileInfo, 0, len(entries))
+	for _, entry := range entries {
+		files = append(files, fileInfoFromEntry(entry.Name(), remoteJoin(cleaned, entry.Name()), entry))
+	}
+	return files, nil
+}
+
+// Stat resolves one path to its metadata.
+func (n *nativeFiles) Stat(ctx context.Context, raw string) (model.FileInfo, error) {
+	cleaned, err := cleanRemotePath(raw)
+	if err != nil {
+		return model.FileInfo{}, err
+	}
+	info, err := n.client.Stat(cleaned)
+	if err != nil {
+		return model.FileInfo{}, convertSFTPError("stat", cleaned, err)
+	}
+	name := remoteBaseName(cleaned)
+	return fileInfoFromEntry(name, cleaned, info), nil
+}
+
+// Read opens a remote file for streaming. Closing the reader releases the
+// remote handle; the reader observes ctx cancellation by closing its handle.
+func (n *nativeFiles) Read(ctx context.Context, raw string) (io.ReadCloser, error) {
+	cleaned, err := cleanRemotePath(raw)
+	if err != nil {
+		return nil, err
+	}
+	info, err := n.client.Stat(cleaned)
+	if err != nil {
+		return nil, convertSFTPError("stat", cleaned, err)
+	}
+	if info.IsDir() {
+		return nil, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; download a regular file", cleaned)
+	}
+	file, err := n.client.Open(cleaned)
+	if err != nil {
+		return nil, convertSFTPError("open", cleaned, err)
+	}
+	return &cancellableReadCloser{ctx: ctx, file: file}, nil
+}
+
+// Write streams bytes into a remote file. overwrite=false never replaces an
+// existing path; overwrite=true truncates and rewrites the destination.
+func (n *nativeFiles) Write(ctx context.Context, raw string, source io.Reader, size int64, overwrite bool) (model.FileInfo, error) {
+	cleaned, err := cleanRemotePath(raw)
+	if err != nil {
+		return model.FileInfo{}, err
+	}
+	if cleaned == "/" {
+		return model.FileInfo{}, model.Errorf("INVALID_ARGUMENT", "remote file path is required")
+	}
+	info, statErr := n.client.Stat(cleaned)
+	switch {
+	case statErr == nil && info.IsDir():
+		return model.FileInfo{}, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; choose a file path", cleaned)
+	case statErr == nil && !overwrite:
+		return model.FileInfo{}, model.Errorf("ALREADY_EXISTS", "remote path %s exists; set overwrite=true to replace it", cleaned)
+	case !errors.Is(statErr, os.ErrNotExist) && statErr != nil:
+		return model.FileInfo{}, convertSFTPError("stat", cleaned, statErr)
+	}
+	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	if !overwrite {
+		flags |= os.O_EXCL
+	}
+	file, err := n.client.OpenFile(cleaned, flags)
+	if err != nil {
+		return model.FileInfo{}, convertSFTPError("open", cleaned, err)
+	}
+	defer file.Close()
+	written, copyErr := copyWithContext(ctx, file, source)
+	if copyErr != nil {
+		// A failed upload must not leave a half-written file masquerading as
+		// content, so the partial destination is removed.
+		_ = n.client.Remove(cleaned)
+		return model.FileInfo{}, fmt.Errorf("upload %s: %w", cleaned, copyErr)
+	}
+	if written != size && size > 0 {
+		_ = n.client.Remove(cleaned)
+		return model.FileInfo{}, fmt.Errorf("upload %s: transferred %d of %d bytes", cleaned, written, size)
+	}
+	info, err = n.client.Stat(cleaned)
+	if err != nil {
+		return model.FileInfo{}, convertSFTPError("stat", cleaned, err)
+	}
+	return fileInfoFromEntry(remoteBaseName(cleaned), cleaned, info), nil
+}
+
+// Mkdir creates a directory; intermediate components must already exist.
+func (n *nativeFiles) Mkdir(ctx context.Context, raw string) error {
+	cleaned, err := cleanRemotePath(raw)
+	if err != nil {
+		return err
+	}
+	if cleaned == "/" {
+		return model.Errorf("INVALID_ARGUMENT", "remote root directory already exists")
+	}
+	if err := n.client.Mkdir(cleaned); err != nil {
+		return convertSFTPError("mkdir", cleaned, err)
+	}
+	return nil
+}
+
+// Rename moves one path. Without overwrite the destination must not exist;
+// with overwrite the server's POSIX rename extension replaces atomically and
+// the capability is advertised honestly instead of emulated.
+func (n *nativeFiles) Rename(ctx context.Context, raw, destination string) error {
+	source, err := cleanRemotePath(raw)
+	if err != nil {
+		return err
+	}
+	target, err := cleanRemotePath(destination)
+	if err != nil {
+		return err
+	}
+	if source == "/" || target == "/" {
+		return model.Errorf("INVALID_ARGUMENT", "the remote root cannot be renamed")
+	}
+	if source == target {
+		return nil
+	}
+	_, statErr := n.client.Stat(target)
+	if statErr == nil {
+		return model.Errorf("ALREADY_EXISTS", "rename destination %s exists; remove it first or overwrite explicitly", target)
+	}
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return convertSFTPError("stat", target, statErr)
+	}
+	if _, supported := n.client.HasExtension("posix-rename@openssh.com"); supported {
+		if err := n.client.PosixRename(source, target); err != nil {
+			return convertSFTPError("rename", source, err)
+		}
+		return nil
+	}
+	if err := n.client.Rename(source, target); err != nil {
+		return convertSFTPError("rename", source, err)
+	}
+	return nil
+}
+
+// Remove deletes a file or, with recursive=true, a directory subtree.
+func (n *nativeFiles) Remove(ctx context.Context, raw string, recursive bool) error {
+	cleaned, err := cleanRemotePath(raw)
+	if err != nil {
+		return err
+	}
+	if cleaned == "/" {
+		return model.Errorf("INVALID_ARGUMENT", "the remote root cannot be deleted")
+	}
+	info, err := n.client.Stat(cleaned)
+	if err != nil {
+		return convertSFTPError("stat", cleaned, err)
+	}
+	if !info.IsDir() {
+		if err := n.client.Remove(cleaned); err != nil {
+			return convertSFTPError("remove", cleaned, err)
+		}
+		return nil
+	}
+	if !recursive {
+		return model.Errorf("CONFIRM_REQUIRED", "remote path %s is a directory; set recursive=true to delete its contents", cleaned)
+	}
+	if err := n.client.RemoveAll(cleaned); err != nil {
+		return convertSFTPError("remove", cleaned, err)
+	}
+	return nil
+}
+
+// cancellableReadCloser wraps an sftp.File so context cancellation and Close
+// both end streaming promptly without tearing down the whole client.
+type cancellableReadCloser struct {
+	ctx  context.Context
+	file *sftp.File
+	once sync.Once
+}
+
+func (r *cancellableReadCloser) Read(p []byte) (int, error) {
+	select {
+	case <-r.ctx.Done():
+		r.Close()
+		return 0, r.ctx.Err()
+	default:
+	}
+	count, err := r.file.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.Close()
+	}
+	return count, err
+}
+
+// Close releases the remote handle. Read observes ctx cancellation only
+// between packets, so a cancelled transfer also closes the handle promptly.
+func (r *cancellableReadCloser) Close() error {
+	var result error
+	r.once.Do(func() { result = r.file.Close() })
+	return result
+}
+
+// copyWithContext streams source into writer, aborting promptly on ctx end.
+func copyWithContext(ctx context.Context, writer io.Writer, source io.Reader) (int64, error) {
+	buffer := make([]byte, copyChunkSize)
+	var total int64
+	for {
+		select {
+		case <-ctx.Done():
+			return total, ctx.Err()
+		default:
+		}
+		readCount, readErr := source.Read(buffer)
+		if readCount > 0 {
+			written, writeErr := writer.Write(buffer[:readCount])
+			total += int64(written)
+			if writeErr != nil {
+				return total, writeErr
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return total, nil
+			}
+			return total, readErr
+		}
+	}
+}
+
+// convertSFTPError maps transport failures onto structured errors.
+func convertSFTPError(op, path string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return model.Errorf("NOT_FOUND", "remote path %s does not exist", path)
+	}
+	var status *sftp.StatusError
+	if errors.As(err, &status) {
+		switch status.FxCode() {
+		case sftp.ErrSSHFxPermissionDenied:
+			return model.Errorf("PERMISSION_DENIED", "remote %s of %s was denied", op, path)
+		case sftp.ErrSSHFxNoSuchFile:
+			return model.Errorf("NOT_FOUND", "remote path %s does not exist", path)
+		case sftp.ErrSSHFxBadMessage:
+			return model.Errorf("INVALID_ARGUMENT", "remote %s of %s failed: bad message", op, path)
+		case sftp.ErrSSHFxNoConnection:
+			return model.Errorf("SESSION_CLOSED", "the SFTP channel lost its connection during %s", op)
+		}
+	}
+	if errors.Is(err, sftp.ErrSSHFxOpUnsupported) {
+		return model.Errorf("NATIVE_UNAVAILABLE", "remote server rejected %s of %s", op, path)
+	}
+	return fmt.Errorf("remote %s of %s: %w", op, path, err)
+}
+
+// fileInfoFromEntry converts an os.FileInfo to the wire representation.
+func fileInfoFromEntry(name, fullPath string, info os.FileInfo) model.FileInfo {
+	entry := model.FileInfo{
+		Name:       name,
+		Path:       fullPath,
+		Size:       info.Size(),
+		Mode:       info.Mode().String(),
+		Directory:  info.IsDir(),
+		ModifiedAt: info.ModTime().UTC(),
+	}
+	return entry
+}

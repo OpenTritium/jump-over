@@ -1,0 +1,175 @@
+package rpc
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/OpenTritium/jump-over/internal/config"
+	"github.com/OpenTritium/jump-over/internal/model"
+)
+
+type Client struct {
+	cfg  config.Config
+	http *http.Client
+}
+
+func NewClient(cfg config.Config) *Client {
+	dialer := &net.Dialer{}
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "unix", cfg.Socket)
+	}}
+	return &Client{cfg: cfg, http: &http.Client{Transport: transport}}
+}
+
+func (c *Client) Call(ctx context.Context, method, path string, body, out any) error {
+	callContext, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	var input io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("encode request: %w", err)
+		}
+		input = bytes.NewReader(encoded)
+	}
+	request, err := http.NewRequestWithContext(callContext, method, "http://jumpover"+path, input)
+	if err != nil {
+		return fmt.Errorf("create local request: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := c.http.Do(request)
+	if err != nil {
+		return fmt.Errorf("contact local daemon: %w", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	decoder := json.NewDecoder(io.LimitReader(response.Body, 64<<20))
+	if response.StatusCode >= 400 {
+		var failure struct {
+			Error *model.Error `json:"error"`
+		}
+		if err := decoder.Decode(&failure); err != nil || failure.Error == nil {
+			return model.Errorf("DAEMON_PROTOCOL_ERROR", "daemon returned HTTP %d without a structured error", response.StatusCode)
+		}
+		return failure.Error
+	}
+	if out == nil {
+		_, err := io.Copy(io.Discard, response.Body)
+		return err
+	}
+	if err := decoder.Decode(out); err != nil {
+		return fmt.Errorf("decode daemon response: %w", err)
+	}
+	return nil
+}
+
+func (c *Client) Ensure(ctx context.Context) error {
+	probe, cancel := context.WithTimeout(ctx, time.Second)
+	var health struct {
+		Version string `json:"version"`
+	}
+	err := c.Call(probe, http.MethodGet, "/v1/health", nil, &health)
+	cancel()
+	if err == nil {
+		if health.Version != model.Version {
+			return model.Errorf("DAEMON_VERSION_MISMATCH", "running daemon is %s, client is %s; restart the daemon explicitly", health.Version, model.Version)
+		}
+		return nil
+	}
+	if err := c.cfg.Prepare(); err != nil {
+		return err
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("find current executable: %w", err)
+	}
+	logFile, err := os.OpenFile(filepath.Join(c.cfg.Dir, "daemon.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("open daemon log: %w", err)
+	}
+	defer func() { _ = logFile.Close() }()
+	readyReader, readyWriter, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("create daemon readiness channel: %w", err)
+	}
+	defer func() { _ = readyReader.Close() }()
+	command := exec.CommandContext(context.WithoutCancel(ctx), executable, "--state-dir", c.cfg.Dir, "daemon")
+	command.Env = append(os.Environ(), "JUMPOVER_READY_FD=3")
+	command.ExtraFiles = []*os.File{readyWriter}
+	command.Stdout = logFile
+	command.Stderr = logFile
+	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := command.Start(); err != nil {
+		_ = readyWriter.Close()
+		return fmt.Errorf("start local daemon: %w", err)
+	}
+	_ = readyWriter.Close()
+	go func() { _ = command.Wait() }()
+	ready := make(chan error, 1)
+	go func() {
+		line, err := bufio.NewReader(readyReader).ReadString('\n')
+		if err == nil && line != "ready\n" {
+			err = errors.New("daemon returned an invalid readiness message")
+		}
+		ready <- err
+	}()
+	startupContext, startupCancel := context.WithTimeout(ctx, 20*time.Second)
+	defer startupCancel()
+	select {
+	case <-startupContext.Done():
+		return fmt.Errorf("daemon startup: %w", startupContext.Err())
+	case err := <-ready:
+		if err != nil {
+			return fmt.Errorf("daemon startup failed; inspect %s: %w", filepath.Join(c.cfg.Dir, "daemon.log"), err)
+		}
+	}
+	return c.Call(ctx, http.MethodGet, "/v1/health", nil, &health)
+}
+
+func (c *Client) Watch(ctx context.Context, sessionID string, after uint64, callback func(model.Event) error) error {
+	path := "/v1/sessions/" + url.PathEscape(sessionID) + "/watch?after=" + strconv.FormatUint(after, 10)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://jumpover"+path, nil)
+	if err != nil {
+		return err
+	}
+	response, err := c.http.Do(request)
+	if err != nil {
+		return fmt.Errorf("watch session: %w", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	decoder := json.NewDecoder(response.Body)
+	if response.StatusCode >= 400 {
+		var failure struct {
+			Error *model.Error `json:"error"`
+		}
+		if err := decoder.Decode(&failure); err != nil || failure.Error == nil {
+			return model.Errorf("DAEMON_PROTOCOL_ERROR", "invalid watch error response")
+		}
+		return failure.Error
+	}
+	for {
+		var event model.Event
+		if err := decoder.Decode(&event); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if err := callback(event); err != nil {
+			return err
+		}
+	}
+}
