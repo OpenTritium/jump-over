@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,7 +65,11 @@ func (c *loginCmd) Run(env *cmdEnv) error {
 		}
 		req.Password = line
 	} else if !c.Validate && freshLogin(&req) {
-		pw, err := readPassword()
+		terminal := terminalFor()
+		if terminal == nil {
+			return failure("no terminal available for the password prompt; rerun on a terminal or use --password-stdin")
+		}
+		pw, err := terminal.ReadPassword()
 		if err != nil {
 			return err
 		}
@@ -86,7 +91,11 @@ func (c *loginCmd) Run(env *cmdEnv) error {
 			return authChallenge(&status)
 		}
 		env.printf("%s", challengePrompt(status))
-		answer, err := readChallenge()
+		terminal := terminalFor()
+		if terminal == nil {
+			return failure("no terminal available for the challenge prompt")
+		}
+		answer, err := terminal.ReadLine()
 		if err != nil {
 			return err
 		}
@@ -145,7 +154,7 @@ func applyChallenge(req *model.LoginRequest, status *model.AuthStatus, answer st
 		req.MFACode = ""
 		req.MFAType = ""
 	default: // mfa and any other input kind
-		if len(status.MFATypes) > 1 && req.MFAType == "" && containsFold(status.MFATypes, answer) {
+		if len(status.MFATypes) > 1 && req.MFAType == "" && slices.ContainsFunc(status.MFATypes, func(s string) bool { return strings.EqualFold(s, answer) }) {
 			// The answer names the challenge type; the code follows next round.
 			req.MFAType = answer
 			req.MFACode = ""
@@ -154,15 +163,6 @@ func applyChallenge(req *model.LoginRequest, status *model.AuthStatus, answer st
 		}
 		req.Captcha = ""
 	}
-}
-
-func containsFold(list []string, v string) bool {
-	for _, s := range list {
-		if strings.EqualFold(s, v) {
-			return true
-		}
-	}
-	return false
 }
 
 func (c *authStatusCmd) Run(env *cmdEnv) error {
@@ -182,29 +182,21 @@ func (c *logoutCmd) Run(env *cmdEnv) error {
 
 // ---------------- terminal input (never argv, never echoed) ----------------
 
-// terminal is swappable so tests can drive the login flow deterministically.
+// terminal is the interactive input contract used by the login flow.
 type terminal interface {
 	ReadPassword() (string, error)
 	ReadLine() (string, error)
 }
 
-var terminalFor = func() terminal {
-	if hasTTY() {
+func terminalFor() terminal {
+	if tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
+		_ = tty.Close()
 		return ttyTerminal{}
 	}
 	if term.IsTerminal(int(os.Stdin.Fd())) {
 		return ttyTerminal{}
 	}
 	return nil
-}
-
-func hasTTY() bool {
-	f, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return false
-	}
-	_ = f.Close()
-	return true
 }
 
 type ttyTerminal struct{}
@@ -246,22 +238,6 @@ func openTTY() (*os.File, error) {
 		return nil, fmt.Errorf("open terminal: %w", err)
 	}
 	return tty, nil
-}
-
-func readPassword() (string, error) {
-	t := terminalFor()
-	if t == nil {
-		return "", failure("no terminal available for the password prompt; rerun on a terminal or use --password-stdin")
-	}
-	return t.ReadPassword()
-}
-
-func readChallenge() (string, error) {
-	t := terminalFor()
-	if t == nil {
-		return "", failure("no terminal available for the challenge prompt")
-	}
-	return t.ReadLine()
 }
 
 // readStdinLine reads exactly one line from stdin (--password-stdin).

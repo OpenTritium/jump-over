@@ -123,16 +123,16 @@ func TestEventFilterMatchesTypesAndOperations(t *testing.T) {
 }
 
 func TestOperationTerminalDetection(t *testing.T) {
-	if !operationTerminal(model.Event{Operation: &model.Operation{State: "completed"}}) {
+	if !(model.Event{Operation: &model.Operation{State: "completed"}}).OperationTerminal() {
 		t.Fatal("completed payload not terminal")
 	}
-	if operationTerminal(model.Event{Operation: &model.Operation{State: "running"}}) {
+	if (model.Event{Operation: &model.Operation{State: "running"}}).OperationTerminal() {
 		t.Fatal("running payload treated terminal")
 	}
-	if !operationTerminal(model.Event{Type: "operation.failed"}) {
+	if !(model.Event{Type: "operation.failed"}).OperationTerminal() {
 		t.Fatal("failed type not terminal")
 	}
-	if operationTerminal(model.Event{Type: "operation.output"}) {
+	if (model.Event{Type: "operation.output"}).OperationTerminal() {
 		t.Fatal("output type treated terminal")
 	}
 }

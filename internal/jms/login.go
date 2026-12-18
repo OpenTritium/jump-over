@@ -238,7 +238,6 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 	status := m.baseStatus(p)
 	status.State = "authenticated"
 	status.WebAuthenticated = true
-	status.APIAuthenticated = true
 	status.Message = "Login verified. The daemon maintains this profile; sessions survive individual CLI and MCP calls."
 	return status, nil
 }

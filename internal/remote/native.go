@@ -1,11 +1,14 @@
 package remote
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,7 +47,7 @@ type hostKeyStore struct {
 // x/crypto/ssh/knownhosts so hashed entries, wildcards, and @revoked markers
 // behave like OpenSSH.
 func (l *hostKeyStore) verifier() (ssh.HostKeyCallback, func() error, error) {
-	if err := os.MkdirAll(dirOf(l.path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
 		return nil, nil, fmt.Errorf("create known_hosts directory: %w", err)
 	}
 	file, err := os.OpenFile(l.path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
@@ -71,7 +74,7 @@ func (l *hostKeyStore) verifier() (ssh.HostKeyCallback, func() error, error) {
 			return fmt.Errorf("%w: pinned %v, offered %s for %s", errHostKeyMismatch, keyErr.Want, ssh.FingerprintSHA256(key), hostname)
 		case errors.As(err, &keyErr):
 			pendMu.Lock()
-			pending = append(pending, knownhostsLine(remote, key))
+			pending = append(pending, knownhosts.Line([]string{remote.String()}, key))
 			pendMu.Unlock()
 			return nil
 		default:
@@ -107,16 +110,11 @@ func (l *hostKeyStore) verifier() (ssh.HostKeyCallback, func() error, error) {
 	return callback, persist, nil
 }
 
-func knownhostsLine(remote net.Addr, key ssh.PublicKey) string {
-	return knownhosts.Line([]string{remote.String()}, key)
-}
-
 // sshEndpoint is one established native connection plus its connection token.
 type sshEndpoint struct {
-	client    *ssh.Client
-	transport string
-	conn      model.Connection
-	expire    func(model.Connection)
+	client *ssh.Client
+	conn   model.Connection
+	expire func(model.Connection)
 }
 
 func (e *sshEndpoint) teardown() {
@@ -152,7 +150,7 @@ func (f *Factory) dialSSH(ctx context.Context, target model.Target, protocol, me
 		HostKeyCallback: callback,
 		Timeout:         nativeDialTimeout,
 	}
-	address := net.JoinHostPort(conn.Host, fmt.Sprint(portOr(conn.Port, 22)))
+	address := net.JoinHostPort(conn.Host, strconv.Itoa(cmp.Or(conn.Port, 22)))
 	type outcome struct {
 		client *ssh.Client
 		err    error
@@ -188,7 +186,7 @@ func (f *Factory) dialSSH(ctx context.Context, target model.Target, protocol, me
 		f.expireToken(conn)
 		return nil, err
 	}
-	return &sshEndpoint{client: out.client, transport: transportLabelNative, conn: conn, expire: f.expireToken}, nil
+	return &sshEndpoint{client: out.client, conn: conn, expire: f.expireToken}, nil
 }
 
 // nativeCredentials prefers explicit gateway-provided credentials and falls
@@ -203,13 +201,6 @@ func nativeCredentials(conn model.Connection) (string, string) {
 	return conn.Username, conn.Password
 }
 
-func portOr(port, fallback int) int {
-	if port > 0 {
-		return port
-	}
-	return fallback
-}
-
 // scrubError keeps token values out of transport error strings.
 func scrubError(err error, secrets ...string) error {
 	message := err.Error()
@@ -219,11 +210,4 @@ func scrubError(err error, secrets ...string) error {
 		}
 	}
 	return errors.New(message)
-}
-
-func dirOf(path string) string {
-	if index := strings.LastIndexByte(path, '/'); index > 0 {
-		return path[:index]
-	}
-	return "."
 }

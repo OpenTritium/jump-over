@@ -24,7 +24,6 @@ import (
 
 const (
 	sessionPath    = "/api/v1/authentication/user-session/"
-	profilePath    = "/api/v1/users/profile/"
 	loginPath      = "/core/auth/login/"
 	mfaPath        = "/core/auth/login/mfa/"
 	keyringService = "JumpOver"
@@ -278,7 +277,6 @@ func (m *Manager) Status(ctx context.Context, name string) (model.AuthStatus, er
 	if webErr != nil {
 		status.Message = model.PublicError(webErr).Message
 	}
-	status.APIAuthenticated = status.WebAuthenticated
 	if status.WebAuthenticated {
 		status.State = "authenticated"
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -193,7 +194,7 @@ func (s *serverAdapter) register(server *mcp.Server) {
 		Description: "Open a persistent shell session on an asset. The session keeps cd/export/su across run calls. Use previous_session after a context reset.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in openIn) (*mcp.CallToolResult, openOut, error) {
 		body := model.OpenRequest{
-			Profile:           orDefault(in.Profile, "default"),
+			Profile:           in.Profile,
 			Asset:             in.Asset,
 			Account:           in.Account,
 			Transport:         in.Transport,
@@ -414,10 +415,8 @@ func (s *serverAdapter) latestOperation(ctx context.Context, session string) (st
 	if err := s.call(ctx, "GET", path, nil, &page); err != nil {
 		return "", err
 	}
-	for i := len(page.Events) - 1; i >= 0; i-- {
-		if page.Events[i].OperationID != "" {
-			return page.Events[i].OperationID, nil
-		}
+	if latest := page.LatestOperationID(); latest != "" {
+		return latest, nil
 	}
 	return "", fmt.Errorf("no operations recorded for session %s yet", session)
 }
@@ -444,15 +443,24 @@ func (s *serverAdapter) watch(ctx context.Context, in watchIn) (*mcp.CallToolRes
 	if in.MaxMS > 0 {
 		budget = in.MaxMS
 	}
-	deadline, cancel := context.WithTimeout(ctx, msDuration(budget))
+	deadline, cancel := context.WithTimeout(ctx, time.Duration(budget)*time.Millisecond)
 	defer cancel()
+	var types map[string]bool
+	if in.Types != "" {
+		types = make(map[string]bool)
+		for _, part := range strings.Split(in.Types, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				types[part] = true
+			}
+		}
+	}
 	err := s.client.Watch(deadline, in.Session, in.After, func(ev model.Event) error {
-		if in.Types != "" && !typeAllowed(in.Types, ev.Type) {
+		if types != nil && !types[ev.Type] {
 			return nil
 		}
 		out.Events = append(out.Events, ev)
 		out.LastCursor = ev.Sequence
-		if in.UntilOp != "" && ev.OperationID == in.UntilOp && operationTerminal(ev) {
+		if in.UntilOp != "" && ev.OperationID == in.UntilOp && ev.OperationTerminal() {
 			return errWatchDone
 		}
 		if in.MaxCount > 0 && int64(len(out.Events)) >= in.MaxCount {
@@ -470,56 +478,8 @@ func (s *serverAdapter) watch(ctx context.Context, in watchIn) (*mcp.CallToolRes
 	return text(out)
 }
 
-// typeAllowed checks a comma-separated allow-list against one event type.
-func typeAllowed(list, t string) bool {
-	for _, part := range splitComma(list) {
-		if part == t {
-			return true
-		}
-	}
-	return false
-}
-
-func splitComma(s string) []string {
-	var out []string
-	start := 0
-	for i := 0; i <= len(s); i++ {
-		if i == len(s) || s[i] == ',' {
-			if i > start {
-				out = append(out, s[start:i])
-			}
-			start = i + 1
-		}
-	}
-	return out
-}
-
-// operationTerminal mirrors Operation.Terminal for event payloads that carry
-// the state only in the type.
-func operationTerminal(ev model.Event) bool {
-	if ev.Operation != nil {
-		return ev.Operation.Terminal()
-	}
-	for _, suffix := range []string{".completed", ".failed", ".cancelled", ".unknown"} {
-		if len(ev.Type) >= len(suffix) && ev.Type[len(ev.Type)-len(suffix):] == suffix {
-			return true
-		}
-	}
-	return false
-}
-
 // errWatchDone stops the daemon stream from inside the callback.
 var errWatchDone = fmt.Errorf("watch: stop condition reached")
-
-// msDuration converts milliseconds to a duration.
-func msDuration(ms int64) time.Duration { return time.Duration(ms) * time.Millisecond }
-
-func orDefault(v, d string) string {
-	if v == "" {
-		return d
-	}
-	return v
-}
 
 func orDefaultInt64(v, d int64) int64 {
 	if v == 0 {

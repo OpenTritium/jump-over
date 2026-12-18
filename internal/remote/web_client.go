@@ -13,29 +13,27 @@ import (
 
 // webClient performs cookie-authenticated HTTP against the KoKo connector.
 type webClient struct {
-	base     string
-	sid      string
-	cookies  []*http.Cookie
-	client   *http.Client
-	headerID string
+	base    string
+	sid     string
+	cookies []*http.Cookie
+	client  *http.Client
 }
 
 // newWebClient wires the connector URL and request identity header. The base
 // URL was already validated while building the websocket endpoint.
 func newWebClient(conn model.Connection, baseURL, sid string) *webClient {
 	return &webClient{
-		base:     strings.TrimSuffix(baseURL, "/"),
-		sid:      sid,
-		cookies:  conn.Cookies,
-		client:   &http.Client{Timeout: elfinderRequestLimit},
-		headerID: sid,
+		base:    strings.TrimSuffix(baseURL, "/"),
+		sid:     sid,
+		cookies: conn.Cookies,
+		client:  &http.Client{Timeout: elfinderRequestLimit},
 	}
 }
 
-// cookieHeader serializes the stored web session cookies.
-func (c *webClient) cookieHeader() string {
+// cookieHeader serializes session cookies for HTTP and websocket handshakes.
+func cookieHeader(cookies []*http.Cookie) string {
 	var builder strings.Builder
-	for _, cookie := range c.cookies {
+	for _, cookie := range cookies {
 		if cookie == nil || cookie.Value == "" {
 			continue
 		}
@@ -102,11 +100,11 @@ func (c *webClient) post(ctx context.Context, target, contentType string, body i
 
 // decorate adds the shared web session headers to one request.
 func (c *webClient) decorate(request *http.Request) {
-	if cookies := c.cookieHeader(); cookies != "" {
+	if cookies := cookieHeader(c.cookies); cookies != "" {
 		request.Header.Set("Cookie", cookies)
 	}
-	if c.headerID != "" {
-		request.Header.Set("JMS-KoKo-Request-ID", c.headerID)
+	if c.sid != "" {
+		request.Header.Set("JMS-KoKo-Request-ID", c.sid)
 	}
 	request.Header.Set("Accept", "application/json")
 }

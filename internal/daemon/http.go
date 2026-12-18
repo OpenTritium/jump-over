@@ -12,129 +12,103 @@ import (
 	"time"
 
 	"github.com/OpenTritium/jump-over/internal/engine"
-	"github.com/OpenTritium/jump-over/internal/jms"
 	"github.com/OpenTritium/jump-over/internal/model"
+	"github.com/OpenTritium/jump-over/internal/rpc"
 )
 
 type server struct {
 	engine  *engine.Engine
-	gateway *jms.Manager
+	gateway model.Gateway
 }
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, map[string]any{"version": model.Version, "pid": os.Getpid()}, nil)
+	route(mux, "GET /v1/health", func(*http.Request) (any, error) {
+		return rpc.Health{Version: model.Version, PID: os.Getpid()}, nil
 	})
-	mux.HandleFunc("POST /v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
-		request, err := decode[model.LoginRequest](w, r)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		status, err := s.gateway.Login(r.Context(), request)
-		respond(w, status, err)
+	routeJSON(mux, "POST /v1/auth/login", func(r *http.Request, request model.LoginRequest) (any, error) {
+		return s.gateway.Login(r.Context(), request)
 	})
-	mux.HandleFunc("GET /v1/auth/{profile}", func(w http.ResponseWriter, r *http.Request) {
-		status, err := s.gateway.Status(r.Context(), r.PathValue("profile"))
-		respond(w, status, err)
+	route(mux, "GET /v1/auth/{profile}", func(r *http.Request) (any, error) {
+		return s.gateway.Status(r.Context(), r.PathValue("profile"))
 	})
-	mux.HandleFunc("DELETE /v1/auth/{profile}", func(w http.ResponseWriter, r *http.Request) {
+	route(mux, "DELETE /v1/auth/{profile}", func(r *http.Request) (any, error) {
 		err := s.gateway.Logout(r.Context(), r.PathValue("profile"))
-		respond(w, map[string]bool{"logged_out": err == nil}, err)
+		return map[string]bool{"logged_out": err == nil}, err
 	})
-	mux.HandleFunc("GET /v1/assets", func(w http.ResponseWriter, r *http.Request) {
-		assets, err := s.gateway.Assets(r.Context(), r.URL.Query().Get("profile"), r.URL.Query().Get("search"))
-		respond(w, assets, err)
+	route(mux, "GET /v1/assets", func(r *http.Request) (any, error) {
+		return s.gateway.Assets(r.Context(), r.URL.Query().Get("profile"), r.URL.Query().Get("search"))
 	})
-	mux.HandleFunc("GET /v1/sessions", func(w http.ResponseWriter, r *http.Request) {
-		sessions, err := s.engine.Sessions()
-		respond(w, sessions, err)
+	route(mux, "GET /v1/sessions", func(*http.Request) (any, error) {
+		return s.engine.Sessions()
 	})
-	mux.HandleFunc("POST /v1/sessions", func(w http.ResponseWriter, r *http.Request) {
-		request, err := decode[model.OpenRequest](w, r)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		session, err := s.engine.Open(r.Context(), request)
-		respond(w, session, err)
+	routeJSON(mux, "POST /v1/sessions", func(r *http.Request, request model.OpenRequest) (any, error) {
+		return s.engine.Open(r.Context(), request)
 	})
-	mux.HandleFunc("GET /v1/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
-		session, err := s.engine.Session(r.PathValue("id"))
-		respond(w, session, err)
+	route(mux, "GET /v1/sessions/{id}", func(r *http.Request) (any, error) {
+		return s.engine.Session(r.PathValue("id"))
 	})
-	mux.HandleFunc("DELETE /v1/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
-		session, err := s.engine.CloseSession(r.PathValue("id"))
-		respond(w, session, err)
+	route(mux, "DELETE /v1/sessions/{id}", func(r *http.Request) (any, error) {
+		return s.engine.CloseSession(r.PathValue("id"))
 	})
-	mux.HandleFunc("POST /v1/sessions/{id}/run", func(w http.ResponseWriter, r *http.Request) {
-		request, err := decode[model.RunRequest](w, r)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		operation, err := s.engine.Run(r.Context(), r.PathValue("id"), request)
-		respond(w, operation, err)
+	routeJSON(mux, "POST /v1/sessions/{id}/run", func(r *http.Request, request model.RunRequest) (any, error) {
+		return s.engine.Run(r.Context(), r.PathValue("id"), request)
 	})
-	mux.HandleFunc("POST /v1/sessions/{id}/input", func(w http.ResponseWriter, r *http.Request) {
-		request, err := decode[model.InputRequest](w, r)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		session, err := s.engine.Input(r.PathValue("id"), request)
-		respond(w, session, err)
+	routeJSON(mux, "POST /v1/sessions/{id}/input", func(r *http.Request, request model.InputRequest) (any, error) {
+		return s.engine.Input(r.PathValue("id"), request)
 	})
-	mux.HandleFunc("POST /v1/sessions/{id}/resize", func(w http.ResponseWriter, r *http.Request) {
-		request, err := decode[model.ResizeRequest](w, r)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		session, err := s.engine.Resize(r.PathValue("id"), request)
-		respond(w, session, err)
+	routeJSON(mux, "POST /v1/sessions/{id}/resize", func(r *http.Request, request model.ResizeRequest) (any, error) {
+		return s.engine.Resize(r.PathValue("id"), request)
 	})
-	mux.HandleFunc("POST /v1/sessions/{id}/interrupt", func(w http.ResponseWriter, r *http.Request) {
-		session, err := s.engine.Interrupt(r.PathValue("id"))
-		respond(w, session, err)
+	route(mux, "POST /v1/sessions/{id}/interrupt", func(r *http.Request) (any, error) {
+		return s.engine.Interrupt(r.PathValue("id"))
 	})
-	mux.HandleFunc("GET /v1/sessions/{id}/operations/{operation}", func(w http.ResponseWriter, r *http.Request) {
+	route(mux, "GET /v1/sessions/{id}/operations/{operation}", func(r *http.Request) (any, error) {
 		wait, err := milliseconds(r, "wait_ms")
 		if err != nil {
-			respond(w, nil, err)
-			return
+			return nil, err
 		}
-		operation, err := s.engine.Wait(r.Context(), r.PathValue("id"), r.PathValue("operation"), wait)
-		respond(w, operation, err)
+		return s.engine.Wait(r.Context(), r.PathValue("id"), r.PathValue("operation"), wait)
 	})
-	mux.HandleFunc("POST /v1/sessions/{id}/operations/{operation}/cancel", func(w http.ResponseWriter, r *http.Request) {
-		operation, err := s.engine.Cancel(r.PathValue("id"), r.PathValue("operation"))
-		respond(w, operation, err)
+	route(mux, "POST /v1/sessions/{id}/operations/{operation}/cancel", func(r *http.Request) (any, error) {
+		return s.engine.Cancel(r.PathValue("id"), r.PathValue("operation"))
 	})
-	mux.HandleFunc("GET /v1/sessions/{id}/events", func(w http.ResponseWriter, r *http.Request) {
+	route(mux, "GET /v1/sessions/{id}/events", func(r *http.Request) (any, error) {
 		after, limit, err := eventQuery(r)
 		if err != nil {
-			respond(w, nil, err)
-			return
+			return nil, err
 		}
-		page, err := s.engine.Events(r.PathValue("id"), after, limit)
-		respond(w, page, err)
+		return s.engine.Events(r.PathValue("id"), after, limit)
 	})
 	mux.HandleFunc("GET /v1/sessions/{id}/watch", s.watch)
-	mux.HandleFunc("POST /v1/sessions/{id}/files", func(w http.ResponseWriter, r *http.Request) {
-		request, err := decode[model.FileRequest](w, r)
+	routeJSON(mux, "POST /v1/sessions/{id}/files", func(r *http.Request, request model.FileRequest) (any, error) {
+		return s.engine.Files(r.Context(), r.PathValue("id"), request)
+	})
+	route(mux, "/", func(*http.Request) (any, error) {
+		return nil, model.Errorf("NOT_FOUND", "unknown local API route")
+	})
+	return mux
+}
+
+// route adapts one handler to the shared JSON response envelope.
+func route(mux *http.ServeMux, pattern string, handle func(*http.Request) (any, error)) {
+	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		value, err := handle(r)
+		respond(w, value, err)
+	})
+}
+
+// routeJSON decodes one JSON request body before invoking the handler.
+func routeJSON[In any](mux *http.ServeMux, pattern string, handle func(*http.Request, In) (any, error)) {
+	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		request, err := decode[In](w, r)
 		if err != nil {
 			respond(w, nil, err)
 			return
 		}
-		result, err := s.engine.Files(r.Context(), r.PathValue("id"), request)
-		respond(w, result, err)
+		value, err := handle(r, request)
+		respond(w, value, err)
 	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, nil, model.Errorf("NOT_FOUND", "unknown local API route"))
-	})
-	return mux
 }
 
 func decode[T any](w http.ResponseWriter, r *http.Request) (T, error) {
@@ -185,8 +159,8 @@ func milliseconds(r *http.Request, name string) (time.Duration, error) {
 		return 0, nil
 	}
 	number, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || number < 0 || number > 120000 {
-		return 0, model.Errorf("INVALID_ARGUMENT", "%s must be between 0 and 120000 milliseconds", name)
+	if err != nil || number < 0 || number > model.MaxWaitMS {
+		return 0, model.Errorf("INVALID_ARGUMENT", "%s must be between 0 and %d milliseconds", name, model.MaxWaitMS)
 	}
 	return time.Duration(number) * time.Millisecond, nil
 }

@@ -61,7 +61,7 @@ func (c *watchCmd) Run(env *cmdEnv) error {
 		if err := env.emitLine(ev); err != nil {
 			return err
 		}
-		if filter.until != "" && ev.OperationID == filter.until && operationTerminal(ev) {
+		if filter.until != "" && ev.OperationID == filter.until && ev.OperationTerminal() {
 			return errWatchDone
 		}
 		return nil
@@ -105,18 +105,4 @@ func (f eventFilter) matches(ev model.Event) bool {
 		return false
 	}
 	return true
-}
-
-// operationTerminal reports terminal operation events even when the daemon
-// carries the state only in the event type.
-func operationTerminal(ev model.Event) bool {
-	if ev.Operation != nil {
-		return ev.Operation.Terminal()
-	}
-	for _, suffix := range []string{".completed", ".failed", ".cancelled", ".unknown"} {
-		if strings.HasSuffix(strings.ToLower(ev.Type), suffix) {
-			return true
-		}
-	}
-	return false
 }

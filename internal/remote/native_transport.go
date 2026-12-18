@@ -111,8 +111,8 @@ func (t *nativeTerminal) Write(p []byte) (int, error) {
 // Resize updates the PTY dimensions, then forwards SIGWINCH so the shell and
 // running programs observe the new size.
 func (t *nativeTerminal) Resize(columns, rows int) error {
-	if columns < 1 || rows < 1 || columns > 1000 || rows > 1000 {
-		return model.Errorf("INVALID_ARGUMENT", "terminal dimensions must be between 1 and 1000")
+	if err := model.ValidateDimensions(columns, rows); err != nil {
+		return err
 	}
 	t.mu.Lock()
 	closed := t.closed

@@ -6,10 +6,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
 const Version = "0.1.1"
+
+// MaxWaitMS bounds bounded wait requests accepted by the daemon.
+const MaxWaitMS = 120000
 
 type Error struct {
 	Code      string `json:"code"`
@@ -49,7 +53,6 @@ type AuthStatus struct {
 	Username         string     `json:"username,omitempty"`
 	State            string     `json:"state"`
 	WebAuthenticated bool       `json:"web_authenticated"`
-	APIAuthenticated bool       `json:"api_authenticated"`
 	Remembered       bool       `json:"remembered"`
 	CheckedAt        time.Time  `json:"checked_at"`
 	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
@@ -110,7 +113,6 @@ type Session struct {
 	CreatedAt         time.Time     `json:"created_at"`
 	ClosedAt          *time.Time    `json:"closed_at,omitempty"`
 	CloseReason       string        `json:"close_reason,omitempty"`
-	ExpiresAt         *time.Time    `json:"expires_at,omitempty"`
 	Notice            string        `json:"notice,omitempty"`
 }
 
@@ -153,6 +155,14 @@ func (o Operation) Terminal() bool {
 	return o.State == "completed" || o.State == "failed" || o.State == "cancelled" || o.State == "unknown"
 }
 
+// ValidateDimensions checks terminal sizes accepted by every layer.
+func ValidateDimensions(columns, rows int) error {
+	if columns < 1 || rows < 1 || columns > 1000 || rows > 1000 {
+		return Errorf("INVALID_ARGUMENT", "terminal dimensions must be between 1 and 1000")
+	}
+	return nil
+}
+
 type Event struct {
 	Sequence    uint64     `json:"sequence"`
 	SessionID   string     `json:"session_id"`
@@ -165,11 +175,36 @@ type Event struct {
 	Error       *Error     `json:"error,omitempty"`
 }
 
+// OperationTerminal reports whether the event marks an operation terminal,
+// including events that carry the state only in their type.
+func (e Event) OperationTerminal() bool {
+	if e.Operation != nil {
+		return e.Operation.Terminal()
+	}
+	kind := strings.ToLower(e.Type)
+	for _, suffix := range []string{".completed", ".failed", ".cancelled", ".unknown"} {
+		if strings.HasSuffix(kind, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 type EventPage struct {
 	Events       []Event `json:"events"`
 	NextCursor   uint64  `json:"next_cursor"`
 	OldestCursor uint64  `json:"oldest_cursor"`
 	Gap          bool    `json:"gap"`
+}
+
+// LatestOperationID returns the newest operation id in the page.
+func (p EventPage) LatestOperationID() string {
+	for i := len(p.Events) - 1; i >= 0; i-- {
+		if p.Events[i].OperationID != "" {
+			return p.Events[i].OperationID
+		}
+	}
+	return ""
 }
 
 type FileInfo struct {
@@ -190,7 +225,6 @@ type FileRequest struct {
 	Recursive   bool   `json:"recursive,omitempty"`
 	Confirm     bool   `json:"confirm,omitempty"`
 	WaitMS      int64  `json:"wait_ms,omitempty"`
-	RequestID   string `json:"request_id,omitempty"`
 }
 
 type FileResult struct {

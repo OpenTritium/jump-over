@@ -61,32 +61,17 @@ func normalizeTransport(transport string) (string, error) {
 // only falls back to KoKo when connection establishment fails for a reason
 // other than authentication or host-key rejection.
 func (f *Factory) OpenTerminal(ctx context.Context, target model.Target, transport string, columns, rows int) (model.Terminal, error) {
-	if columns < 1 || rows < 1 || columns > 1000 || rows > 1000 {
-		return nil, model.Errorf("INVALID_ARGUMENT", "terminal dimensions must be between 1 and 1000")
+	if err := model.ValidateDimensions(columns, rows); err != nil {
+		return nil, err
 	}
 	kind, err := normalizeTransport(transport)
 	if err != nil {
 		return nil, err
 	}
-	switch kind {
-	case transportNative:
-		return f.openNativeTerminal(ctx, target, columns, rows)
-	case transportWeb:
-		return f.openWebTerminal(ctx, target, columns, rows)
-	default:
-		terminal, nativeErr := f.openNativeTerminal(ctx, target, columns, rows)
-		if nativeErr == nil {
-			return terminal, nil
-		}
-		if !canFallback(nativeErr) {
-			return nil, nativeErr
-		}
-		web, webErr := f.openWebTerminal(ctx, target, columns, rows)
-		if webErr == nil {
-			return web, nil
-		}
-		return nil, fmt.Errorf("native terminal unavailable: %w; web terminal unavailable: %w", nativeErr, webErr)
-	}
+	return openTransport(kind, "terminal",
+		func() (model.Terminal, error) { return f.openNativeTerminal(ctx, target, columns, rows) },
+		func() (model.Terminal, error) { return f.openWebTerminal(ctx, target, columns, rows) },
+	)
 }
 
 // OpenFiles opens an independent file channel bound to the login account.
@@ -95,24 +80,35 @@ func (f *Factory) OpenFiles(ctx context.Context, target model.Target, transport 
 	if err != nil {
 		return nil, err
 	}
+	return openTransport(kind, "file transport",
+		func() (model.Files, error) { return f.openNativeFiles(ctx, target) },
+		func() (model.Files, error) { return f.openWebFiles(ctx, target) },
+	)
+}
+
+// openTransport selects the requested channel and applies the auto fallback
+// policy exactly once for terminals and files.
+func openTransport[T any](kind, label string, native, web func() (T, error)) (T, error) {
 	switch kind {
 	case transportNative:
-		return f.openNativeFiles(ctx, target)
+		return native()
 	case transportWeb:
-		return f.openWebFiles(ctx, target)
+		return web()
 	default:
-		files, nativeErr := f.openNativeFiles(ctx, target)
+		result, nativeErr := native()
 		if nativeErr == nil {
-			return files, nil
+			return result, nil
 		}
 		if !canFallback(nativeErr) {
-			return nil, nativeErr
+			var zero T
+			return zero, nativeErr
 		}
-		web, webErr := f.openWebFiles(ctx, target)
+		fallback, webErr := web()
 		if webErr == nil {
-			return web, nil
+			return fallback, nil
 		}
-		return nil, fmt.Errorf("native file transport unavailable: %w; web file transport unavailable: %w", nativeErr, webErr)
+		var zero T
+		return zero, fmt.Errorf("native %s unavailable: %w; web %s unavailable: %w", label, nativeErr, label, webErr)
 	}
 }
 

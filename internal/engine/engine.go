@@ -96,8 +96,8 @@ func (e *Engine) Open(ctx context.Context, request model.OpenRequest) (model.Ses
 	if request.Rows == 0 {
 		request.Rows = 32
 	}
-	if request.Columns < 1 || request.Rows < 1 || request.Columns > 1000 || request.Rows > 1000 {
-		return model.Session{}, model.Errorf("INVALID_ARGUMENT", "terminal dimensions must be between 1 and 1000")
+	if err := model.ValidateDimensions(request.Columns, request.Rows); err != nil {
+		return model.Session{}, err
 	}
 	if request.PreviousSessionID != "" {
 		previous, err := e.store.Session(request.PreviousSessionID)
@@ -188,8 +188,8 @@ func (e *Engine) Run(ctx context.Context, sessionID string, request model.RunReq
 	if strings.TrimSpace(request.Command) == "" || strings.ContainsRune(request.Command, 0) {
 		return model.Operation{}, model.Errorf("INVALID_ARGUMENT", "command must be nonempty and contain no NUL bytes")
 	}
-	if request.WaitMS < 0 || request.WaitMS > 120000 {
-		return model.Operation{}, model.Errorf("INVALID_ARGUMENT", "wait_ms must be between 0 and 120000")
+	if request.WaitMS < 0 || request.WaitMS > model.MaxWaitMS {
+		return model.Operation{}, model.Errorf("INVALID_ARGUMENT", "wait_ms must be between 0 and %d", model.MaxWaitMS)
 	}
 	managed, err := e.live(sessionID)
 	if err != nil {
@@ -420,8 +420,8 @@ func (e *Engine) Input(sessionID string, request model.InputRequest) (model.Sess
 }
 
 func (e *Engine) Resize(sessionID string, request model.ResizeRequest) (model.Session, error) {
-	if request.Columns < 1 || request.Rows < 1 || request.Columns > 1000 || request.Rows > 1000 {
-		return model.Session{}, model.Errorf("INVALID_ARGUMENT", "terminal dimensions must be between 1 and 1000")
+	if err := model.ValidateDimensions(request.Columns, request.Rows); err != nil {
+		return model.Session{}, err
 	}
 	managed, err := e.live(sessionID)
 	if err != nil {

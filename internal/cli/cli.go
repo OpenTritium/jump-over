@@ -14,7 +14,7 @@ import (
 // Exit-status conventions (main maps these to process exit codes):
 // 0 success; 1 general failure; 2 usage; 3 authentication required or login
 // challenge pending; 4 remote operation failed / non-zero remote exit;
-// 5 session closed or shell context reset; 6 daemon unreachable.
+// 5 session closed or shell context reset.
 
 const (
 	exitSuccess       = 0
@@ -23,7 +23,6 @@ const (
 	exitAuth          = 3
 	exitOperationFail = 4
 	exitContextReset  = 5
-	exitDaemonDown    = 6
 )
 
 // Run executes one CLI invocation; args excludes the program name. Returns

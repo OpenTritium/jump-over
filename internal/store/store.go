@@ -3,7 +3,6 @@ package store
 import (
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 
@@ -338,9 +337,4 @@ func (s *Store) Recover() error {
 		}
 	}
 	return nil
-}
-
-func IsNotFound(err error) bool {
-	var public *model.Error
-	return errors.As(err, &public) && public.Code == "NOT_FOUND"
 }

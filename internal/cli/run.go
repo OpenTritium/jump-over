@@ -2,8 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"slices"
-	"sort"
 	"strings"
 
 	"github.com/OpenTritium/jump-over/internal/model"
@@ -210,12 +208,8 @@ func latestOperationID(env *cmdEnv, id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	events := page.Events
-	sort.SliceStable(events, func(i, j int) bool { return events[i].Sequence < events[j].Sequence })
-	for _, event := range slices.Backward(events) {
-		if event.OperationID != "" {
-			return event.OperationID, nil
-		}
+	if latest := page.LatestOperationID(); latest != "" {
+		return latest, nil
 	}
 	return "", failure("no operations recorded for session %s yet", id)
 }

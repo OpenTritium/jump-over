@@ -110,7 +110,11 @@ func (c *cmdEnv) emitHuman(v any) error {
 	case *model.Operation:
 		fmt.Fprintf(c.stdout, "operation: %s (%s)\nstate:     %s\n", t.ID, t.Kind, t.State)
 		if t.Command != "" {
-			fmt.Fprintf(c.stdout, "command:   %s\n", firstLine(t.Command))
+			command := t.Command
+			if before, _, ok := strings.Cut(command, "\n"); ok {
+				command = before
+			}
+			fmt.Fprintf(c.stdout, "command:   %s\n", command)
 		}
 		if t.ExitCode != nil {
 			fmt.Fprintf(c.stdout, "exit:      %d\n", *t.ExitCode)
@@ -141,7 +145,6 @@ func authStatusText(s *model.AuthStatus) string {
 	}
 	add("state:       %s", s.State)
 	add("web:         %v", s.WebAuthenticated)
-	add("api:         %v", s.APIAuthenticated)
 	add("remembered:  %v", s.Remembered)
 	if s.NeedsInput != "" {
 		add("needs_input: %s", s.NeedsInput)
@@ -197,11 +200,4 @@ func emitTable(w io.Writer, header []string, rows int, cell func(int) []string) 
 		printRow(r)
 	}
 	return nil
-}
-
-func firstLine(s string) string {
-	if before, _, ok := strings.Cut(s, "\n"); ok {
-		return before
-	}
-	return s
 }

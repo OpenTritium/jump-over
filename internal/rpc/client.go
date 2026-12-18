@@ -35,6 +35,19 @@ func NewClient(cfg config.Config) *Client {
 	return &Client{cfg: cfg, http: &http.Client{Transport: transport}}
 }
 
+// Health is the daemon self-report served by /v1/health.
+type Health struct {
+	Version string `json:"version"`
+	PID     int    `json:"pid"`
+}
+
+// Health probes the daemon and returns its version and process id.
+func (c *Client) Health(ctx context.Context) (Health, error) {
+	var health Health
+	err := c.Call(ctx, http.MethodGet, "/v1/health", nil, &health)
+	return health, err
+}
+
 func (c *Client) Call(ctx context.Context, method, path string, body, out any) error {
 	callContext, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -58,13 +71,7 @@ func (c *Client) Call(ctx context.Context, method, path string, body, out any) e
 	defer func() { _ = response.Body.Close() }()
 	decoder := json.NewDecoder(io.LimitReader(response.Body, 64<<20))
 	if response.StatusCode >= 400 {
-		var failure struct {
-			Error *model.Error `json:"error"`
-		}
-		if err := decoder.Decode(&failure); err != nil || failure.Error == nil {
-			return model.Errorf("DAEMON_PROTOCOL_ERROR", "daemon returned HTTP %d without a structured error", response.StatusCode)
-		}
-		return failure.Error
+		return decodeErrorResponse(decoder, fmt.Sprintf("daemon returned HTTP %d without a structured error", response.StatusCode))
 	}
 	if out == nil {
 		_, err := io.Copy(io.Discard, response.Body)
@@ -78,10 +85,7 @@ func (c *Client) Call(ctx context.Context, method, path string, body, out any) e
 
 func (c *Client) Ensure(ctx context.Context) error {
 	probe, cancel := context.WithTimeout(ctx, time.Second)
-	var health struct {
-		Version string `json:"version"`
-	}
-	err := c.Call(probe, http.MethodGet, "/v1/health", nil, &health)
+	health, err := c.Health(probe)
 	cancel()
 	if err == nil {
 		if health.Version != model.Version {
@@ -93,7 +97,7 @@ func (c *Client) Ensure(ctx context.Context) error {
 		return err
 	}
 	if c.startSocketUnit(ctx) {
-		if err := c.Call(ctx, http.MethodGet, "/v1/health", nil, &health); err == nil && health.Version == model.Version {
+		if health, err := c.Health(ctx); err == nil && health.Version == model.Version {
 			return nil
 		}
 	}
@@ -143,7 +147,19 @@ func (c *Client) Ensure(ctx context.Context) error {
 			return fmt.Errorf("daemon startup failed; inspect %s: %w", filepath.Join(c.cfg.Dir, "daemon.log"), err)
 		}
 	}
-	return c.Call(ctx, http.MethodGet, "/v1/health", nil, &health)
+	_, err = c.Health(ctx)
+	return err
+}
+
+// decodeErrorResponse turns one daemon error envelope into a model error.
+func decodeErrorResponse(decoder *json.Decoder, fallback string) error {
+	var failure struct {
+		Error *model.Error `json:"error"`
+	}
+	if err := decoder.Decode(&failure); err != nil || failure.Error == nil {
+		return model.Errorf("DAEMON_PROTOCOL_ERROR", "%s", fallback)
+	}
+	return failure.Error
 }
 
 // startSocketUnit asks the user service manager to start the socket unit and
@@ -168,13 +184,7 @@ func (c *Client) Watch(ctx context.Context, sessionID string, after uint64, call
 	defer func() { _ = response.Body.Close() }()
 	decoder := json.NewDecoder(response.Body)
 	if response.StatusCode >= 400 {
-		var failure struct {
-			Error *model.Error `json:"error"`
-		}
-		if err := decoder.Decode(&failure); err != nil || failure.Error == nil {
-			return model.Errorf("DAEMON_PROTOCOL_ERROR", "invalid watch error response")
-		}
-		return failure.Error
+		return decodeErrorResponse(decoder, "invalid watch error response")
 	}
 	for {
 		var event model.Event

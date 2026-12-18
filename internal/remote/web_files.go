@@ -22,15 +22,13 @@ const (
 
 // elfinderEntry is one elFinder hash entry as returned by KoKo.
 type elfinderEntry struct {
-	Name   string `json:"name"`
-	Hash   string `json:"hash"`
-	Phash  string `json:"phash"`
-	Mime   string `json:"mime"`
-	Size   int64  `json:"size"`
-	Ts     int64  `json:"ts"`
-	Read   bool   `json:"read"`
-	Write  bool   `json:"write"`
-	Locked bool   `json:"locked"`
+	Name  string `json:"name"`
+	Hash  string `json:"hash"`
+	Mime  string `json:"mime"`
+	Size  int64  `json:"size"`
+	Ts    int64  `json:"ts"`
+	Read  bool   `json:"read"`
+	Write bool   `json:"write"`
 }
 
 // elfinderResponse is the subset of elFinder replies this transport uses.
@@ -56,41 +54,14 @@ type webFiles struct {
 // openWebFiles establishes the elFinder websocket session and its HTTP
 // connector; the handshake is the only phase that observes ctx.
 func (f *Factory) openWebFiles(ctx context.Context, target model.Target) (model.Files, error) {
-	conn, err := f.gateway.Connection(ctx, target, "sftp", "web_sftp")
+	connection, sid, err := f.openKoKoSession(ctx, target, "sftp", "web_sftp", "gateway returned no KoKo SFTP token", func(conn model.Connection) string {
+		return fmt.Sprintf("/koko/ws/elfinder/?type=elfinder&target_id=%s&token=%s", url.QueryEscape(target.Asset.ID), url.QueryEscape(conn.TokenID))
+	})
 	if err != nil {
 		return nil, err
 	}
-	if conn.TokenID == "" {
-		f.expireToken(conn)
-		return nil, model.Errorf("AUTH_REQUIRED", "gateway returned no KoKo SFTP token")
-	}
-	if conn.BaseURL == "" {
-		f.expireToken(conn)
-		return nil, model.Errorf("INVALID_ARGUMENT", "gateway returned no base URL for KoKo")
-	}
-	rawURL, err := kokoWebSocketURL(conn.BaseURL, fmt.Sprintf("/koko/ws/elfinder/?type=elfinder&target_id=%s&token=%s", url.QueryEscape(target.Asset.ID), url.QueryEscape(conn.TokenID)))
-	if err != nil {
-		f.expireToken(conn)
-		return nil, err
-	}
-	ws, err := dialKoKo(ctx, conn, rawURL)
-	if err != nil {
-		f.expireToken(conn)
-		return nil, err
-	}
-	done, cancel := context.WithCancel(context.Background())
-	connection := &koKoConnection{ws: ws, conn: conn, tokenID: conn.TokenID, closed: make(chan struct{}), done: done, cancel: cancel, expireToken: f.expireToken}
-	frame, err := readKoKoFrame(ctx, ws, kokoConnectTimeout)
-	if err != nil {
-		connection.expire()
-		return nil, fmt.Errorf("await KoKo elFinder CONNECT: %w", err)
-	}
-	if frame.Type != "CONNECT" || frame.ID == "" {
-		connection.expire()
-		return nil, model.Errorf("NATIVE_UNAVAILABLE", "KoKo elFinder CONNECT frame invalid")
-	}
-	client := newWebClient(conn, conn.BaseURL, frame.ID)
-	session := &webFiles{connection: connection, assetID: target.Asset.ID, sid: frame.ID, client: client, transport: transportLabelWeb}
+	client := newWebClient(connection.conn, connection.conn.BaseURL, sid)
+	session := &webFiles{connection: connection, assetID: target.Asset.ID, sid: sid, client: client, transport: transportLabelWeb}
 	root, err := session.openRoot(ctx)
 	if err != nil {
 		session.Close()
@@ -115,19 +86,12 @@ func (s *webFiles) openRoot(ctx context.Context) (elfinderEntry, error) {
 // request sends one elFinder command; sid and JMS-KoKo-Request-ID are added by
 // the web client, and errors surface without masking.
 func (s *webFiles) request(ctx context.Context, command string, params url.Values) (*elfinderResponse, error) {
-	if err := s.ensureOpen(); err != nil {
-		return nil, err
-	}
-	return s.client.command(ctx, s.assetID, command, params)
-}
-
-func (s *webFiles) ensureOpen() error {
 	select {
 	case <-s.connection.closed:
-		return model.Errorf("SESSION_CLOSED", "KoKo file session is closed; open a new channel")
+		return nil, model.Errorf("SESSION_CLOSED", "KoKo file session is closed; open a new channel")
 	default:
-		return nil
 	}
+	return s.client.command(ctx, s.assetID, command, params)
 }
 
 func (s *webFiles) Transport() string { return s.transport }
@@ -451,16 +415,12 @@ func multipartBody(params url.Values, filename string, source io.Reader, size in
 			fmt.Fprintf(&header, "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n", boundary, key, value)
 		}
 	}
-	fmt.Fprintf(&header, "--%s\r\nContent-Disposition: form-data; name=\"upload[]\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n", boundary, escapeMultipartName(filename))
+	name := strings.ReplaceAll(strings.ReplaceAll(filename, "\\", "\\\\"), "\"", "\\\"")
+	fmt.Fprintf(&header, "--%s\r\nContent-Disposition: form-data; name=\"upload[]\"; filename=\"%s\"\r\nContent-Type: application/octet-stream\r\n\r\n", boundary, name)
 	trailer := "\r\n--" + boundary + "--\r\n"
 	contentType := "multipart/form-data; boundary=" + boundary
 	reader := io.MultiReader(strings.NewReader(header.String()), io.LimitReader(source, size), strings.NewReader(trailer))
 	return contentType, reader
-}
-
-// escapeMultipartName keeps quotes out of the multipart filename field.
-func escapeMultipartName(name string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(name, "\\", "\\\\"), "\"", "\\\"")
 }
 
 // decodeResponse parses one elFinder JSON reply.
@@ -470,22 +430,17 @@ func decodeResponse(payload []byte) (*elfinderResponse, error) {
 		return nil, model.Errorf("NATIVE_UNAVAILABLE", "KoKo elFinder returned a non-JSON response")
 	}
 	if len(response.Error) > 0 {
-		rendered := compactJSON(response.Error)
+		var buffer bytes.Buffer
+		rendered := "<unprintable>"
+		if err := json.Compact(&buffer, response.Error); err == nil {
+			rendered = buffer.String()
+		}
 		if len(rendered) > 300 {
 			rendered = rendered[:300]
 		}
 		return nil, model.Errorf("PERMISSION_DENIED", "KoKo elFinder command failed: %s", rendered)
 	}
 	return &response, nil
-}
-
-// compactJSON renders raw JSON without whitespace for error surfaces.
-func compactJSON(raw json.RawMessage) string {
-	var buffer bytes.Buffer
-	if err := json.Compact(&buffer, raw); err != nil {
-		return "<unprintable>"
-	}
-	return buffer.String()
 }
 
 // Compile-time interface checks for both files transports.

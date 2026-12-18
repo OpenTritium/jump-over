@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
 	"time"
 
@@ -37,7 +36,6 @@ type kokoFrame struct {
 type koKoConnection struct {
 	ws          *websocket.Conn
 	conn        model.Connection
-	tokenID     string
 	closeOne    sync.Once
 	closed      chan struct{}
 	done        context.Context
@@ -46,28 +44,11 @@ type koKoConnection struct {
 	expireToken func(model.Connection)
 }
 
-// ctx exposes the connection lifetime context for websocket reads.
-func (k *koKoConnection) ctx() context.Context { return k.done }
-
 // dialKoKo opens the KoKo websocket with cookies, origin, and subprotocol.
 func dialKoKo(ctx context.Context, conn model.Connection, rawURL string) (*websocket.Conn, error) {
 	header := http.Header{}
-	if len(conn.Cookies) > 0 {
-		var builder strings.Builder
-		for index, cookie := range conn.Cookies {
-			if cookie == nil || cookie.Value == "" {
-				continue
-			}
-			if index > 0 && builder.Len() > 0 {
-				builder.WriteString("; ")
-			}
-			builder.WriteString(cookie.Name)
-			builder.WriteString("=")
-			builder.WriteString(cookie.Value)
-		}
-		if builder.Len() > 0 {
-			header.Set("Cookie", builder.String())
-		}
+	if cookies := cookieHeader(conn.Cookies); cookies != "" {
+		header.Set("Cookie", cookies)
 	}
 	if conn.BaseURL != "" {
 		header.Set("Origin", conn.BaseURL)
@@ -88,44 +69,53 @@ func dialKoKo(ctx context.Context, conn model.Connection, rawURL string) (*webso
 	return ws, nil
 }
 
+// openKoKoSession requests a fresh connection token, dials the KoKo websocket
+// and waits for the CONNECT frame that establishes the session id.
+func (f *Factory) openKoKoSession(ctx context.Context, target model.Target, protocol, method, missingToken string, endpoint func(model.Connection) string) (*koKoConnection, string, error) {
+	conn, err := f.gateway.Connection(ctx, target, protocol, method)
+	if err != nil {
+		return nil, "", err
+	}
+	if conn.TokenID == "" {
+		f.expireToken(conn)
+		return nil, "", model.Errorf("AUTH_REQUIRED", "%s", missingToken)
+	}
+	if conn.BaseURL == "" {
+		f.expireToken(conn)
+		return nil, "", model.Errorf("INVALID_ARGUMENT", "gateway returned no base URL for KoKo")
+	}
+	rawURL, err := kokoWebSocketURL(conn.BaseURL, endpoint(conn))
+	if err != nil {
+		f.expireToken(conn)
+		return nil, "", err
+	}
+	ws, err := dialKoKo(ctx, conn, rawURL)
+	if err != nil {
+		f.expireToken(conn)
+		return nil, "", err
+	}
+	done, cancel := context.WithCancel(context.Background())
+	connection := &koKoConnection{ws: ws, conn: conn, closed: make(chan struct{}), done: done, cancel: cancel, expireToken: f.expireToken}
+	frame, err := readKoKoFrame(ctx, ws, kokoConnectTimeout)
+	if err != nil {
+		connection.expire()
+		return nil, "", fmt.Errorf("await KoKo CONNECT: %w", err)
+	}
+	if frame.Type != "CONNECT" || frame.ID == "" {
+		connection.expire()
+		return nil, "", model.Errorf("NATIVE_UNAVAILABLE", "KoKo CONNECT frame invalid")
+	}
+	return connection, frame.ID, nil
+}
+
 func (k *koKoConnection) send(ctx context.Context, frame kokoFrame) error {
+	payload, err := json.Marshal(frame)
+	if err != nil {
+		return err
+	}
 	k.writeMu.Lock()
 	defer k.writeMu.Unlock()
-	return k.ws.Write(ctx, websocket.MessageText, frame.encode())
-}
-
-// encode renders the frame as a KoKo JSON text message.
-func (frame kokoFrame) encode() []byte {
-	return []byte(fmt.Sprintf(`{"id":%q,"type":%q,"data":%s}`, frame.ID, frame.Type, jsonString(frame.Data)))
-}
-
-// jsonString encodes a Go string as a JSON string literal safely.
-func jsonString(value string) string {
-	var builder strings.Builder
-	builder.Grow(len(value) + 2)
-	builder.WriteByte('"')
-	for _, symbol := range value {
-		switch symbol {
-		case '"':
-			builder.WriteString("\\\"")
-		case '\\':
-			builder.WriteString("\\\\")
-		case '\n':
-			builder.WriteString("\\n")
-		case '\r':
-			builder.WriteString("\\r")
-		case '\t':
-			builder.WriteString("\\t")
-		default:
-			if symbol < 0x20 {
-				fmt.Fprintf(&builder, "\\u%04x", symbol)
-			} else {
-				builder.WriteRune(symbol)
-			}
-		}
-	}
-	builder.WriteByte('"')
-	return builder.String()
+	return k.ws.Write(ctx, websocket.MessageText, payload)
 }
 
 // expire closes the websocket and expires the connection token; 404 is fine.
@@ -154,46 +144,17 @@ type webTerminal struct {
 // and sends TERMINAL_INIT. KoKo is a connection-establishment fallback only;
 // the caller's context is not retained afterwards.
 func (f *Factory) openWebTerminal(ctx context.Context, target model.Target, columns, rows int) (model.Terminal, error) {
-	conn, err := f.gateway.Connection(ctx, target, "ssh", "web_cli")
+	connection, terminalID, err := f.openKoKoSession(ctx, target, "ssh", "web_cli", "gateway returned no KoKo terminal token", func(conn model.Connection) string {
+		return "/koko/ws/terminal/?disableautohash=false&token=" + url.QueryEscape(conn.TokenID)
+	})
 	if err != nil {
 		return nil, err
 	}
-	if conn.TokenID == "" {
-		f.expireToken(conn)
-		return nil, model.Errorf("AUTH_REQUIRED", "gateway returned no KoKo terminal token")
-	}
-	if conn.BaseURL == "" {
-		f.expireToken(conn)
-		return nil, model.Errorf("INVALID_ARGUMENT", "gateway returned no base URL for KoKo")
-	}
-	rawURL, err := kokoWebSocketURL(conn.BaseURL, fmt.Sprintf("/koko/ws/terminal/?disableautohash=false&token=%s", url.QueryEscape(conn.TokenID)))
-	if err != nil {
-		f.expireToken(conn)
-		return nil, err
-	}
-	ws, err := dialKoKo(ctx, conn, rawURL)
-	if err != nil {
-		f.expireToken(conn)
-		return nil, err
-	}
-	done, cancel := context.WithCancel(context.Background())
-	connection := &koKoConnection{ws: ws, conn: conn, tokenID: conn.TokenID, closed: make(chan struct{}), done: done, cancel: cancel, expireToken: f.expireToken}
 	output, sink := io.Pipe()
-	terminal := &webTerminal{connection: connection, done: make(chan struct{}), output: output, sink: sink}
-	// CONNECT and INIT are part of connection establishment only.
-	frame, err := readKoKoFrame(ctx, ws, kokoConnectTimeout)
-	if err != nil {
-		connection.expire()
-		return nil, fmt.Errorf("await KoKo CONNECT: %w", err)
-	}
-	if frame.Type != "CONNECT" || frame.ID == "" {
-		connection.expire()
-		return nil, model.Errorf("NATIVE_UNAVAILABLE", "KoKo CONNECT frame invalid")
-	}
-	terminal.terminalID = frame.ID
+	terminal := &webTerminal{connection: connection, terminalID: terminalID, done: make(chan struct{}), output: output, sink: sink}
 	initPayload := fmt.Sprintf(`{"cols":%d,"rows":%d,"code":""}`, columns, rows)
 	initCtx, cancelInit := context.WithTimeout(context.Background(), kokoRequestTimeout)
-	err = connection.send(initCtx, kokoFrame{ID: terminal.terminalID, Type: "TERMINAL_INIT", Data: initPayload})
+	err = connection.send(initCtx, kokoFrame{ID: terminalID, Type: "TERMINAL_INIT", Data: initPayload})
 	cancelInit()
 	if err != nil {
 		connection.expire()
@@ -226,7 +187,11 @@ func readKoKoFrame(ctx context.Context, ws *websocket.Conn, limit time.Duration)
 			continue
 		}
 		if frame.Type == "CLOSE" || frame.Type == "ERROR" || frame.Type == "TERMINAL_ERROR" {
-			return frame, fmt.Errorf("KoKo session closed: %s", frame.detail())
+			detail := frame.Data
+			if detail == "" {
+				detail = frame.Type
+			}
+			return frame, fmt.Errorf("KoKo session closed: %s", detail)
 		}
 		return frame, nil
 	}
@@ -241,14 +206,6 @@ func parseKoKoFrame(payload []byte) (kokoFrame, error) {
 	return frame, nil
 }
 
-// detail renders a control frame's error text for diagnostics.
-func (frame kokoFrame) detail() string {
-	if frame.Data != "" {
-		return frame.Data
-	}
-	return frame.Type
-}
-
 // readLoop pumps output frames into the read buffer until the socket dies.
 func (t *webTerminal) readLoop() {
 	defer t.readerDone.Do(func() {
@@ -261,7 +218,7 @@ func (t *webTerminal) readLoop() {
 			return
 		default:
 		}
-		kind, payload, err := t.connection.ws.Read(t.connection.ctx())
+		kind, payload, err := t.connection.ws.Read(t.connection.done)
 		if err != nil {
 			return
 		}
@@ -305,7 +262,7 @@ func (t *webTerminal) heartbeatLoop() {
 		case <-t.done:
 			return
 		case <-ticker.C:
-			if err := t.connection.send(t.connection.ctx(), kokoFrame{ID: t.terminalID, Type: "PING", Data: ""}); err != nil {
+			if err := t.connection.send(t.connection.done, kokoFrame{ID: t.terminalID, Type: "PING", Data: ""}); err != nil {
 				return
 			}
 		}
@@ -344,8 +301,8 @@ func (t *webTerminal) Write(p []byte) (int, error) {
 
 // Resize forwards the new dimensions to the KoKo terminal.
 func (t *webTerminal) Resize(columns, rows int) error {
-	if columns < 1 || rows < 1 || columns > 1000 || rows > 1000 {
-		return model.Errorf("INVALID_ARGUMENT", "terminal dimensions must be between 1 and 1000")
+	if err := model.ValidateDimensions(columns, rows); err != nil {
+		return err
 	}
 	t.mu.Lock()
 	closed := t.closed

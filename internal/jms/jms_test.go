@@ -170,12 +170,6 @@ func (f *loginFixture) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = fmt.Fprint(w, `{"ok":true}`)
-	case profilePath:
-		if !f.valid.Load() && r.Header.Get("Authorization") == "" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		_, _ = fmt.Fprint(w, `{"username":"alice"}`)
 	case "/api/v1/perms/users/self/assets/":
 		assets := []model.Asset{{ID: "one", Name: "server", Address: "127.0.0.1"}}
 		if f.ambiguous {
@@ -358,7 +352,7 @@ func TestAmbiguousAssetTargetIsNotGuessed(t *testing.T) {
 	fixture.ambiguous = true
 	manager, _ := authManager(t, fixture)
 	status := fixtureLogin(t, manager, fixture, false)
-	if !status.WebAuthenticated || !status.APIAuthenticated || status.State != "authenticated" {
+	if !status.WebAuthenticated || status.State != "authenticated" {
 		t.Fatalf("login status is inconsistent: %+v", status)
 	}
 	_, err := manager.Resolve(t.Context(), model.OpenRequest{Profile: "default", Asset: "same"})

@@ -42,12 +42,9 @@ func Run(ctx context.Context, cfg config.Config) error {
 		}
 	}()
 	probeContext, cancelProbe := context.WithTimeout(ctx, time.Second)
-	var health struct {
-		Version string `json:"version"`
-	}
-	existing := rpc.NewClient(cfg).Call(probeContext, http.MethodGet, "/v1/health", nil, &health) == nil
+	_, existingErr := rpc.NewClient(cfg).Health(probeContext)
 	cancelProbe()
-	if existing {
+	if existingErr == nil {
 		if os.Getenv("JUMPOVER_READY_FD") != "" {
 			return notifyReady()
 		}
@@ -89,9 +86,6 @@ func Run(ctx context.Context, cfg config.Config) error {
 	}
 	defer func() { _ = listener.Close() }()
 	if !activated {
-		if err := os.Remove(cfg.Socket); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove stale daemon socket: %w", err)
-		}
 		if err := os.Chmod(cfg.Socket, 0o600); err != nil {
 			return fmt.Errorf("protect daemon socket: %w", err)
 		}
@@ -165,6 +159,9 @@ func notifyReady() error {
 func listen(ctx context.Context, cfg config.Config) (net.Listener, bool, error) {
 	pid, err := strconv.ParseUint(os.Getenv("LISTEN_PID"), 10, 0)
 	if err != nil || pid != uint64(os.Getpid()) {
+		if err := os.Remove(cfg.Socket); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, false, fmt.Errorf("remove stale daemon socket: %w", err)
+		}
 		var listenConfig net.ListenConfig
 		listener, err := listenConfig.Listen(ctx, "unix", cfg.Socket)
 		if err != nil {

@@ -3,9 +3,6 @@ package engine
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,8 +18,8 @@ import (
 )
 
 func (e *Engine) Files(ctx context.Context, sessionID string, request model.FileRequest) (model.FileResult, error) {
-	if request.WaitMS < 0 || request.WaitMS > 120000 {
-		return model.FileResult{}, model.Errorf("INVALID_ARGUMENT", "wait_ms must be between 0 and 120000")
+	if request.WaitMS < 0 || request.WaitMS > model.MaxWaitMS {
+		return model.FileResult{}, model.Errorf("INVALID_ARGUMENT", "wait_ms must be between 0 and %d", model.MaxWaitMS)
 	}
 	managed, err := e.live(sessionID)
 	if err != nil {
@@ -112,27 +109,11 @@ func (e *Engine) transfer(managed *managedSession, request model.FileRequest) (m
 	if managed.snapshot.State == "closed" {
 		return model.Operation{}, model.Errorf("SESSION_CLOSED", "the session is closed; open a new shell")
 	}
-	canonical := request
-	canonical.WaitMS = 0
-	canonical.RequestID = ""
-	encoded, err := json.Marshal(canonical)
-	if err != nil {
-		return model.Operation{}, err
-	}
-	digest := sha256.Sum256(encoded)
-	hash := hex.EncodeToString(digest[:])
-	previous, err := e.store.Request(managed.snapshot.ID, request.RequestID, hash)
-	if err != nil {
-		return model.Operation{}, err
-	}
-	if previous != nil {
-		return *previous, nil
-	}
-	operation := model.Operation{ID: "o_" + rand.Text(), SessionID: managed.snapshot.ID, Kind: request.Action, State: "running", RequestID: request.RequestID, StartedAt: time.Now().UTC(), Notice: "Transfer paths are absolute within the file channel root; shell cwd and switched user do not apply."}
+	operation := model.Operation{ID: "o_" + rand.Text(), SessionID: managed.snapshot.ID, Kind: request.Action, State: "running", StartedAt: time.Now().UTC(), Notice: "Transfer paths are absolute within the file channel root; shell cwd and switched user do not apply."}
 	transferContext, cancel := context.WithCancel(e.ctx)
 	running := &runningOperation{snapshot: operation, cancel: cancel}
 	event := model.Event{SessionID: operation.SessionID, OperationID: operation.ID, Type: "operation.started", Operation: &operation}
-	if err := e.commit(nil, &operation, &event, hash); err != nil {
+	if err := e.commit(nil, &operation, &event, ""); err != nil {
 		cancel()
 		return model.Operation{}, err
 	}
@@ -284,36 +265,49 @@ func collectUploadTree(localRoot, remoteRoot string) ([]uploadEntry, int64, erro
 	return entries, total, nil
 }
 
+// statRemote distinguishes an absent path from other stat failures.
+func statRemote(ctx context.Context, files model.Files, remotePath string) (model.FileInfo, bool, error) {
+	info, err := files.Stat(ctx, remotePath)
+	if err == nil {
+		return info, true, nil
+	}
+	var known *model.Error
+	if errors.As(err, &known) && known.Code == "NOT_FOUND" {
+		return model.FileInfo{}, false, nil
+	}
+	return model.FileInfo{}, false, err
+}
+
 // prepareRemoteRoot validates the destination through the file transport and
 // creates it when absent. It returns the cleaned absolute path for joins.
 func prepareRemoteRoot(ctx context.Context, files model.Files, raw string) (string, error) {
-	info, err := files.Stat(ctx, raw)
+	info, exists, err := statRemote(ctx, files, raw)
 	switch {
-	case err == nil && !info.Directory:
+	case err != nil:
+		return "", err
+	case exists && !info.Directory:
 		return "", model.Errorf("INVALID_ARGUMENT", "remote path %s exists and is not a directory", raw)
-	case err == nil:
+	case exists:
 		return path.Clean(raw), nil
-	case hasCode(err, "NOT_FOUND"):
+	default:
 		if err := files.Mkdir(ctx, raw); err != nil {
 			return "", err
 		}
 		return path.Clean(raw), nil
-	default:
-		return "", err
 	}
 }
 
 func ensureRemoteDirectory(ctx context.Context, files model.Files, remotePath string) error {
-	info, err := files.Stat(ctx, remotePath)
+	info, exists, err := statRemote(ctx, files, remotePath)
 	switch {
-	case err == nil && info.Directory:
-		return nil
-	case err == nil:
-		return model.Errorf("INVALID_ARGUMENT", "remote path %s exists and is not a directory", remotePath)
-	case hasCode(err, "NOT_FOUND"):
-		return files.Mkdir(ctx, remotePath)
-	default:
+	case err != nil:
 		return err
+	case exists && info.Directory:
+		return nil
+	case exists:
+		return model.Errorf("INVALID_ARGUMENT", "remote path %s exists and is not a directory", remotePath)
+	default:
+		return files.Mkdir(ctx, remotePath)
 	}
 }
 
@@ -446,14 +440,15 @@ func collectRemoteTree(ctx context.Context, files model.Files, remoteDir, relDir
 		if err := ctx.Err(); err != nil {
 			return tree, 0, err
 		}
-		if err := validateRemoteEntryName(child.Name); err != nil {
-			return tree, 0, err
+		name := child.Name
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+			return tree, 0, model.Errorf("PROTOCOL_ERROR", "remote listing returned an unsafe entry name %q", name)
 		}
-		rel := child.Name
+		rel := name
 		if relDir != "" {
-			rel = relDir + "/" + child.Name
+			rel = relDir + "/" + name
 		}
-		remote := joinRemote(remoteDir, child.Name)
+		remote := joinRemote(remoteDir, name)
 		if child.Directory {
 			tree.directories = append(tree.directories, rel)
 			subtree, subTotal, err := collectRemoteTree(ctx, files, remote, rel)
@@ -477,20 +472,6 @@ func joinRemote(dir, name string) string {
 		return "/" + name
 	}
 	return dir + "/" + name
-}
-
-// validateRemoteEntryName rejects names that could escape the local
-// destination when a remote listing is mirrored onto disk.
-func validateRemoteEntryName(name string) error {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
-		return model.Errorf("PROTOCOL_ERROR", "remote listing returned an unsafe entry name %q", name)
-	}
-	return nil
-}
-
-func hasCode(err error, code string) bool {
-	var known *model.Error
-	return errors.As(err, &known) && known.Code == code
 }
 
 func (e *Engine) progress(running *runningOperation, transferred int64) {

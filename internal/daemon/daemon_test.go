@@ -37,6 +37,28 @@ func TestListenIgnoresForeignActivationEnvironment(t *testing.T) {
 	}
 }
 
+func TestListenReplacesStaleSocket(t *testing.T) {
+	cfg := testConfig(t)
+	if err := os.WriteFile(cfg.Socket, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	listener, activated, err := listen(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	if activated {
+		t.Fatal("stale socket file claimed activation")
+	}
+	info, err := os.Stat(cfg.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("daemon socket was not bound: %v", info.Mode())
+	}
+}
+
 func TestListenRejectsActivationWithoutDescriptor(t *testing.T) {
 	t.Setenv("LISTEN_PID", strconv.Itoa(os.Getpid()))
 	t.Setenv("LISTEN_FDS", "0")
