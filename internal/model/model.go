@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const Version = "0.1.1"
+const Version = "0.1.2"
 
 // MaxWaitMS bounds bounded wait requests accepted by the daemon.
 const MaxWaitMS = 120000
