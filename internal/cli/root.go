@@ -16,7 +16,7 @@ type rootCmd struct {
 	Quiet bool `help:"Suppress informational notes on stderr."`
 
 	Login     loginCmd         `cmd:"" help:"Login with username/password; interactive, password never on argv."`
-	Auth      authCmd          `cmd:"" help:"Auth status, logout and legacy state import."`
+	Auth      authCmd          `cmd:"" help:"Auth status and logout."`
 	Assets    assetsCmd        `cmd:"" help:"List assets your account may reach."`
 	Open      openCmd          `cmd:"" help:"Open a persistent shell session on an asset."`
 	Sessions  sessionsCmd      `cmd:"" help:"List sessions known to the daemon."`
@@ -105,8 +105,6 @@ func selectCommand(root *rootCmd, ctx *kong.Context) *parsedCLI {
 		p.run, p.runName = root.Auth.Status.Run, "auth status"
 	case "auth logout":
 		p.run, p.runName = root.Auth.Logout.Run, "auth logout"
-	case "auth import":
-		p.run, p.runName = root.Auth.Import.Run, "auth import"
 	case "auth":
 		p.run, p.runName = authHelp, "auth"
 	case "assets":

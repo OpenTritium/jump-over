@@ -11,15 +11,13 @@ import (
 )
 
 type profileData struct {
-	Name            string         `json:"name"`
-	BaseURL         string         `json:"base_url"`
-	Username        string         `json:"username,omitempty"`
-	OrgID           string         `json:"org_id,omitempty"`
-	Remembered      bool           `json:"remembered"`
-	Cookies         []*http.Cookie `json:"cookies,omitempty"`
-	AccessKeyID     string         `json:"access_key_id,omitempty"`
-	AccessKeySecret string         `json:"access_key_secret,omitempty"`
-	Blocked         bool           `json:"automatic_login_blocked,omitempty"`
+	Name       string         `json:"name"`
+	BaseURL    string         `json:"base_url"`
+	Username   string         `json:"username,omitempty"`
+	OrgID      string         `json:"org_id,omitempty"`
+	Remembered bool           `json:"remembered"`
+	Cookies    []*http.Cookie `json:"cookies,omitempty"`
+	Blocked    bool           `json:"automatic_login_blocked,omitempty"`
 }
 
 var profileName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)

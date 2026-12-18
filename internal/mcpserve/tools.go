@@ -114,7 +114,7 @@ type filesIn struct {
 	Destination string `json:"destination,omitempty" jsonschema:"mv only: absolute remote destination path inside the asset's SFTP virtual root."`
 	LocalPath   string `json:"local_path,omitempty" jsonschema:"get/put only: absolute path on the machine running the daemon."`
 	Overwrite   bool   `json:"overwrite,omitempty" jsonschema:"Explicitly allow replacing an existing file (never implicit)."`
-	Recursive   bool   `json:"recursive,omitempty" jsonschema:"Recurse into directories for get/put/rm."`
+	Recursive   bool   `json:"recursive,omitempty" jsonschema:"get/put: copy a directory tree by mirroring contents; rm: delete a non-empty directory."`
 	Confirm     bool   `json:"confirm,omitempty" jsonschema:"Required true for rm."`
 	WaitMS      int64  `json:"wait_ms,omitempty" jsonschema:"Bounded wait for transfers in ms; default 5000."`
 }
@@ -335,7 +335,7 @@ func (s *serverAdapter) register(server *mcp.Server) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        toolFiles,
-		Description: "File operations on the asset via SFTP: ls, stat, get, put, mkdir, mv, rm. get/put transfer between the asset and the machine running the daemon (local_path must be absolute there). rm requires confirm=true; overwrites require overwrite=true.",
+		Description: "File operations on the asset via SFTP: ls, stat, get, put, mkdir, mv, rm. get/put transfer between the asset and the machine running the daemon (local_path must be absolute there). Directories require recursive=true; rm requires confirm=true; overwrites require overwrite=true.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in filesIn) (*mcp.CallToolResult, filesOut, error) {
 		switch in.Action {
 		case "ls", "stat", "get", "put", "mkdir", "mv", "rm":
@@ -362,6 +362,9 @@ func (s *serverAdapter) register(server *mcp.Server) {
 		if err := s.call(ctx, "POST", "/v1/sessions/"+url.PathEscape(in.Session)+"/files", body, &res); err != nil {
 			return nil, filesOut{}, err
 		}
+		if err := transferFailure(res.Operation); err != nil {
+			return nil, filesOut{}, err
+		}
 		return text(filesOut{Result: res})
 	})
 
@@ -371,6 +374,27 @@ func (s *serverAdapter) register(server *mcp.Server) {
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in watchIn) (*mcp.CallToolResult, watchOut, error) {
 		return s.watch(ctx, in)
 	})
+}
+
+// transferFailure turns a terminal transfer failure into a tool error so the
+// caller does not have to parse the operation envelope to notice it. A still
+// running transfer handle stays a normal result.
+func transferFailure(op *model.Operation) error {
+	if op == nil {
+		return nil
+	}
+	switch op.State {
+	case "failed", "cancelled", "unknown":
+	default:
+		return nil
+	}
+	if op.Error != nil {
+		return fmt.Errorf("transfer %s %s: %s: %s", op.ID, op.State, op.Error.Code, op.Error.Message)
+	}
+	if op.State == "unknown" {
+		return fmt.Errorf("transfer %s outcome unknown; check read/wait before retrying", op.ID)
+	}
+	return fmt.Errorf("transfer %s %s", op.ID, op.State)
 }
 
 // sessionRef is the shared single-session input.

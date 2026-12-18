@@ -49,13 +49,7 @@ jump auth status
 
 自动化入口可用 `--password-stdin` 读取一行密码。不要把密码放进命令行参数、仓库、MCP 配置或模型对话。
 
-已有旧工具配置时，可迁移现有凭据，无需手动复制 cookie 或 Access Key：
-
-```sh
-jump auth import /absolute/path/to/auth-state.json
-```
-
-网页登录状态与 API 状态分别报告；API 可用不等于网页连接可用。导入已有 Access Key 后，原生连接可以在网页 cookie 不可用时继续使用 API 申请短期连接令牌。
+`jump auth status` 报告当前 profile 的登录状态与到期时间；登录态失效时按提示在本地终端重新执行 `jump login`。
 
 用 `--profile` 选择不同登录配置。`JUMPOVER_STATE_DIR` 或根参数 `--state-dir` 可切换独立的状态目录。
 
@@ -111,9 +105,11 @@ jump fs stat s_example /build.tar
 jump fs get s_example /build.tar ./downloaded.tar
 jump fs mv s_example /build.tar /build.saved.tar
 jump fs rm s_example /build.saved.tar --confirm
+jump fs put --recursive s_example ./dist /dist
+jump fs get --recursive s_example /dist ./dist-copy
 ```
 
-路径位于 JumpServer 提供的文件根目录中；该根目录可能映射到服务器的 `/tmp` 等位置。上传、下载默认拒绝覆盖，显式使用 `--overwrite` 才允许替换。删除目录还需要 `--recursive`。文件传输同样返回操作 ID、进度和完成事件。
+路径位于 JumpServer 提供的文件根目录中；该根目录可能映射到服务器的 `/tmp` 等位置。上传、下载默认拒绝覆盖，显式使用 `--overwrite` 才允许替换。目录只接受 `--recursive`：上传把本地目录内容镜像到远端目标目录，下载把远端目录树写入本地目标目录；已有目标目录默认拒绝写入，`--overwrite` 才允许合并并替换同名文件。删除目录还需要 `--recursive`。文件传输同样返回操作 ID、进度和完成事件。
 
 原生 SSH/SFTP 与 KoKo 网页通道在连接建立阶段选择；已经派发的操作不会因切换通道而重新执行。
 

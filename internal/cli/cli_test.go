@@ -171,6 +171,25 @@ func kongParse(root *rootCmd, args []string) (*kong.Context, error) {
 	return parser.Parse(args)
 }
 
+func TestFsRecursiveFlagParsing(t *testing.T) {
+	get := parseForTest(t, []string{"fs", "get", "s1", "/remote", "/local", "--recursive"})
+	if !get.Fs.Get.Recursive || get.Fs.Get.Overwrite {
+		t.Fatalf("fs get flags parsed wrong: %+v", get.Fs.Get)
+	}
+	put := parseForTest(t, []string{"fs", "put", "s1", "/local", "/remote", "--recursive", "--overwrite"})
+	if !put.Fs.Put.Recursive || !put.Fs.Put.Overwrite {
+		t.Fatalf("fs put flags parsed wrong: %+v", put.Fs.Put)
+	}
+}
+
+func TestAuthImportRemoved(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	status, err := Run(t.Context(), []string{"auth", "import", "/tmp/auth-state.json"}, &stdout, &stderr)
+	if status != exitUsage || err == nil {
+		t.Fatalf("auth import must be rejected: status=%d err=%v", status, err)
+	}
+}
+
 func TestHelpSucceedsWithoutRequiredArguments(t *testing.T) {
 	for _, args := range [][]string{{"--help"}, {"open", "--help"}, {"fs", "put", "--help"}, {"mcp", "serve", "--help"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {

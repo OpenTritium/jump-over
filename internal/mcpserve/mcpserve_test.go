@@ -66,6 +66,16 @@ func authRequiredHandler() http.Handler {
 	return mux
 }
 
+func resultText(res *mcp.CallToolResult) string {
+	var text strings.Builder
+	for _, content := range res.Content {
+		if tc, ok := content.(*mcp.TextContent); ok {
+			text.WriteString(tc.Text)
+		}
+	}
+	return text.String()
+}
+
 // TestToolSchemasHaveNoSecretFields ensures no MCP tool can carry a password,
 // token or other credential input.
 func TestToolSchemasHaveNoSecretFields(t *testing.T) {
@@ -126,5 +136,58 @@ func TestAuthRequiredEnvelope(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(got), "password") {
 		t.Errorf("error text must not discuss password input: %q", got)
+	}
+}
+
+// TestFilesTransferFailureIsToolError pins the contract that a completed
+// transfer which failed is an MCP error rather than a silently successful
+// result, while a still-running transfer handle stays a normal result.
+func TestFilesTransferFailureIsToolError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		state     string
+		wantError bool
+	}{
+		{name: "failed", state: "failed", wantError: true},
+		{name: "cancelled", state: "cancelled", wantError: true},
+		{name: "unknown", state: "unknown", wantError: true},
+		{name: "running", state: "running", wantError: false},
+		{name: "completed", state: "completed", wantError: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /v1/sessions/{id}/files", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				operation := model.Operation{ID: "o_transfer", SessionID: r.PathValue("id"), Kind: "get", State: tc.state}
+				if tc.state == "failed" {
+					operation.Error = model.Errorf("NOT_FOUND", "remote path /missing does not exist")
+				}
+				_ = json.NewEncoder(w).Encode(model.FileResult{SessionID: r.PathValue("id"), Account: "deploy", Transport: "native", Operation: &operation})
+			})
+			session, closeFn := connectTestClient(t, mux)
+			defer closeFn()
+			res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+				Name:      "files",
+				Arguments: map[string]any{"session": "s1", "action": "get", "path": "/missing", "local_path": "/tmp/missing"},
+			})
+			if err != nil {
+				t.Fatalf("tools/call: %v", err)
+			}
+			if res.IsError != tc.wantError {
+				t.Fatalf("IsError = %v, want %v (text=%q)", res.IsError, tc.wantError, resultText(res))
+			}
+			if tc.wantError {
+				got := resultText(res)
+				wants := []string{"o_transfer", tc.state}
+				if tc.state == "failed" {
+					wants = append(wants, "NOT_FOUND", "/missing")
+				}
+				for _, want := range wants {
+					if !strings.Contains(got, want) {
+						t.Errorf("error text %q lacks %q", got, want)
+					}
+				}
+			}
+		})
 	}
 }

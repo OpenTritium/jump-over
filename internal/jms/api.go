@@ -3,9 +3,6 @@ package jms
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -19,22 +16,9 @@ import (
 
 const connectionTokenPath = "/api" + "/v1" + "/authentication/" + "connection-token/"
 
-func signRequest(request *http.Request, id, secret string) {
-	date := time.Now().UTC().Format(http.TimeFormat)
-	request.Header.Set("Date", date)
-	message := "(request-target): " + strings.ToLower(request.Method) + " " + request.URL.RequestURI() + "\ndate: " + date
-	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = mac.Write([]byte(message))
-	signature := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-	request.Header.Set("Authorization", fmt.Sprintf(`Signature keyId="%s",algorithm="hmac-sha256",headers="(request-target) date",signature="%s"`, id, signature))
-}
-
 func (m *Manager) apiLocked(ctx context.Context, p *profile, method, path string, body any) (*responseInfo, []byte, error) {
-	signed := p.data.AccessKeyID != "" && p.data.AccessKeySecret != ""
-	if !signed {
-		if err := m.ensureWebLocked(ctx, p); err != nil {
-			return nil, nil, err
-		}
+	if err := m.ensureWebLocked(ctx, p); err != nil {
+		return nil, nil, err
 	}
 	var encoded []byte
 	var err error
@@ -44,16 +28,16 @@ func (m *Manager) apiLocked(ctx context.Context, p *profile, method, path string
 			return nil, nil, err
 		}
 	}
-	response, data, err := m.request(ctx, p, method, path, bytes.NewReader(encoded), "application/json", signed)
+	response, data, err := m.request(ctx, p, method, path, bytes.NewReader(encoded), "application/json")
 	if err != nil {
 		return response, nil, err
 	}
-	if response.StatusCode == http.StatusUnauthorized && !signed {
+	if response.StatusCode == http.StatusUnauthorized {
 		p.verified = time.Time{}
 		if err := m.ensureWebLocked(ctx, p); err != nil {
 			return response, nil, err
 		}
-		response, data, err = m.request(ctx, p, method, path, bytes.NewReader(encoded), "application/json", false)
+		response, data, err = m.request(ctx, p, method, path, bytes.NewReader(encoded), "application/json")
 		if err != nil {
 			return response, nil, err
 		}
@@ -190,7 +174,7 @@ func (m *Manager) Resolve(ctx context.Context, request model.OpenRequest) (model
 		for _, account := range accounts {
 			candidates = append(candidates, account.Name+" / "+account.Username+" ("+account.ID+")")
 		}
-		return model.Target{}, model.Errorf("AMBIGUOUS_ACCOUNT", "choose an account: %s", strings.Join(candidates, ", "))
+		return model.Target{}, model.Errorf("AMBIGUOUS_ACCOUNT", "choose an account by id or name: %s", strings.Join(candidates, ", "))
 	}
 	target := model.Target{Profile: request.Profile, Asset: detail.Asset, Account: accounts[0]}
 	for _, protocol := range detail.Protocols {

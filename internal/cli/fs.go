@@ -56,15 +56,16 @@ func (c *fsStatCmd) Run(env *cmdEnv) error {
 
 type fsGetCmd struct {
 	Session   string   `arg:"" help:"Session id (or '-')."`
-	Path      string   `arg:"" help:"Absolute remote source path."`
+	Path      string   `arg:"" help:"Absolute remote source path (file, or directory with --recursive)."`
 	LocalPath string   `arg:"" help:"Destination path on this machine; made absolute before the call."`
 	Overwrite bool     `help:"Allow replacing an existing local file (never silent)."`
+	Recursive bool     `help:"Download a remote directory tree into the local destination."`
 	Wait      duration `default:"5s" help:"Bounded wait; a running transfer handle is returned on expiry."`
 }
 
 func (c *fsGetCmd) Run(env *cmdEnv) error {
 	return transfer(env, c.Session, c.LocalPath, c.Wait, func(abs string) model.FileRequest {
-		return model.FileRequest{Action: "get", Path: c.Path, LocalPath: abs, Overwrite: c.Overwrite}
+		return model.FileRequest{Action: "get", Path: c.Path, LocalPath: abs, Overwrite: c.Overwrite, Recursive: c.Recursive}
 	})
 }
 
@@ -73,12 +74,13 @@ type fsPutCmd struct {
 	LocalPath string   `arg:"" help:"Source path on this machine; made absolute before the call."`
 	Path      string   `arg:"" help:"Absolute remote destination path."`
 	Overwrite bool     `help:"Allow replacing an existing remote file (never silent)."`
+	Recursive bool     `help:"Upload a local directory tree into the remote destination."`
 	Wait      duration `default:"5s" help:"Bounded wait; a running transfer handle is returned on expiry."`
 }
 
 func (c *fsPutCmd) Run(env *cmdEnv) error {
 	return transfer(env, c.Session, c.LocalPath, c.Wait, func(abs string) model.FileRequest {
-		return model.FileRequest{Action: "put", Path: c.Path, LocalPath: abs, Overwrite: c.Overwrite}
+		return model.FileRequest{Action: "put", Path: c.Path, LocalPath: abs, Overwrite: c.Overwrite, Recursive: c.Recursive}
 	})
 }
 

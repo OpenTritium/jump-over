@@ -9,9 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/OpenTritium/jump-over/internal/model"
@@ -172,15 +175,18 @@ func (e *Engine) transfer(managed *managedSession, request model.FileRequest) (m
 	return operation, nil
 }
 
+// upload copies the local path to the remote destination. A directory is
+// accepted only with recursive=true and its contents mirror the destination.
 func (e *Engine) upload(ctx context.Context, files model.Files, running *runningOperation, request model.FileRequest) error {
-	source, err := os.Open(request.LocalPath)
-	if err != nil {
-		return fmt.Errorf("open upload source: %w", err)
-	}
-	defer func() { _ = source.Close() }()
-	info, err := source.Stat()
+	info, err := os.Stat(request.LocalPath)
 	if err != nil {
 		return fmt.Errorf("stat upload source: %w", err)
+	}
+	if info.IsDir() {
+		if !request.Recursive {
+			return model.Errorf("INVALID_ARGUMENT", "upload source %s is a directory; set recursive=true to upload its contents", request.LocalPath)
+		}
+		return e.uploadDirectory(ctx, files, running, request)
 	}
 	if !info.Mode().IsRegular() {
 		return model.Errorf("INVALID_ARGUMENT", "upload source must be a regular file")
@@ -188,9 +194,127 @@ func (e *Engine) upload(ctx context.Context, files model.Files, running *running
 	running.mu.Lock()
 	running.snapshot.Total = info.Size()
 	running.mu.Unlock()
-	reader := &progressReader{ctx: ctx, source: source, update: func(count int64) { e.progress(running, count) }}
-	_, err = files.Write(ctx, request.Path, reader, info.Size(), request.Overwrite)
+	return e.uploadFile(ctx, files, running, request.LocalPath, request.Path, request.Overwrite, 0, info.Size())
+}
+
+func (e *Engine) uploadFile(ctx context.Context, files model.Files, running *runningOperation, localPath, remotePath string, overwrite bool, base, size int64) error {
+	source, err := os.Open(localPath)
+	if err != nil {
+		return fmt.Errorf("open upload source: %w", err)
+	}
+	defer func() { _ = source.Close() }()
+	reader := &progressReader{ctx: ctx, source: source, update: func(count int64) { e.progress(running, base+count) }}
+	_, err = files.Write(ctx, remotePath, reader, size, overwrite)
 	return err
+}
+
+type uploadEntry struct {
+	localPath  string
+	remotePath string
+	size       int64
+	directory  bool
+}
+
+func (e *Engine) uploadDirectory(ctx context.Context, files model.Files, running *runningOperation, request model.FileRequest) error {
+	root, err := prepareRemoteRoot(ctx, files, request.Path)
+	if err != nil {
+		return err
+	}
+	entries, total, err := collectUploadTree(request.LocalPath, root)
+	if err != nil {
+		return err
+	}
+	running.mu.Lock()
+	running.snapshot.Total = total
+	running.mu.Unlock()
+	var base int64
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.directory {
+			if err := ensureRemoteDirectory(ctx, files, entry.remotePath); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := e.uploadFile(ctx, files, running, entry.localPath, entry.remotePath, request.Overwrite, base, entry.size); err != nil {
+			return err
+		}
+		base += entry.size
+	}
+	return nil
+}
+
+// collectUploadTree walks a local directory once so totals are known before
+// transfer starts and symlinks or device files are rejected up front.
+func collectUploadTree(localRoot, remoteRoot string) ([]uploadEntry, int64, error) {
+	var entries []uploadEntry
+	var total int64
+	err := filepath.WalkDir(localRoot, func(current string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(localRoot, current)
+		if err != nil {
+			return err
+		}
+		remotePath := remoteRoot
+		if rel != "." {
+			remotePath = joinRemote(remoteRoot, filepath.ToSlash(rel))
+		}
+		if entry.IsDir() {
+			entries = append(entries, uploadEntry{localPath: current, remotePath: remotePath, directory: true})
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return model.Errorf("INVALID_ARGUMENT", "upload source %s is not a regular file or directory", current)
+		}
+		entries = append(entries, uploadEntry{localPath: current, remotePath: remotePath, size: info.Size()})
+		total += info.Size()
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return entries, total, nil
+}
+
+// prepareRemoteRoot validates the destination through the file transport and
+// creates it when absent. It returns the cleaned absolute path for joins.
+func prepareRemoteRoot(ctx context.Context, files model.Files, raw string) (string, error) {
+	info, err := files.Stat(ctx, raw)
+	switch {
+	case err == nil && !info.Directory:
+		return "", model.Errorf("INVALID_ARGUMENT", "remote path %s exists and is not a directory", raw)
+	case err == nil:
+		return path.Clean(raw), nil
+	case hasCode(err, "NOT_FOUND"):
+		if err := files.Mkdir(ctx, raw); err != nil {
+			return "", err
+		}
+		return path.Clean(raw), nil
+	default:
+		return "", err
+	}
+}
+
+func ensureRemoteDirectory(ctx context.Context, files model.Files, remotePath string) error {
+	info, err := files.Stat(ctx, remotePath)
+	switch {
+	case err == nil && info.Directory:
+		return nil
+	case err == nil:
+		return model.Errorf("INVALID_ARGUMENT", "remote path %s exists and is not a directory", remotePath)
+	case hasCode(err, "NOT_FOUND"):
+		return files.Mkdir(ctx, remotePath)
+	default:
+		return err
+	}
 }
 
 func (e *Engine) download(ctx context.Context, files model.Files, running *runningOperation, request model.FileRequest) error {
@@ -206,23 +330,30 @@ func (e *Engine) download(ctx context.Context, files model.Files, running *runni
 		return err
 	}
 	if info.Directory {
-		return model.Errorf("INVALID_ARGUMENT", "download source must be a regular file")
+		if !request.Recursive {
+			return model.Errorf("INVALID_ARGUMENT", "download source %s is a directory; set recursive=true to download its contents", request.Path)
+		}
+		return e.downloadDirectory(ctx, files, running, request)
 	}
 	running.mu.Lock()
 	running.snapshot.Total = info.Size
 	running.mu.Unlock()
-	source, err := files.Read(ctx, request.Path)
+	return e.downloadFile(ctx, files, running, request.Path, request.LocalPath, request.Overwrite, 0)
+}
+
+func (e *Engine) downloadFile(ctx context.Context, files model.Files, running *runningOperation, remotePath, localPath string, overwrite bool, base int64) error {
+	source, err := files.Read(ctx, remotePath)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = source.Close() }()
-	destination, err := os.CreateTemp(filepath.Dir(request.LocalPath), ".jumpover-download-*")
+	destination, err := os.CreateTemp(filepath.Dir(localPath), ".jumpover-download-*")
 	if err != nil {
 		return fmt.Errorf("create download staging file: %w", err)
 	}
 	staging := destination.Name()
 	defer func() { _ = os.Remove(staging) }()
-	reader := &progressReader{ctx: ctx, source: source, update: func(count int64) { e.progress(running, count) }}
+	reader := &progressReader{ctx: ctx, source: source, update: func(count int64) { e.progress(running, base+count) }}
 	_, copyErr := io.Copy(destination, reader)
 	closeErr := destination.Close()
 	if err := errors.Join(copyErr, closeErr); err != nil {
@@ -231,14 +362,14 @@ func (e *Engine) download(ctx context.Context, files model.Files, running *runni
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if request.Overwrite {
-		if err := os.Rename(staging, request.LocalPath); err != nil {
+	if overwrite {
+		if err := os.Rename(staging, localPath); err != nil {
 			return fmt.Errorf("finish download: %w", err)
 		}
 	} else {
 		// Both files share a directory/filesystem. Link is an atomic no-replace
 		// publication, so an external creator cannot defeat overwrite=false.
-		if err := os.Link(staging, request.LocalPath); err != nil {
+		if err := os.Link(staging, localPath); err != nil {
 			if errors.Is(err, os.ErrExist) {
 				return model.Errorf("ALREADY_EXISTS", "local destination was created during download")
 			}
@@ -246,6 +377,120 @@ func (e *Engine) download(ctx context.Context, files model.Files, running *runni
 		}
 	}
 	return nil
+}
+
+func (e *Engine) downloadDirectory(ctx context.Context, files model.Files, running *runningOperation, request model.FileRequest) error {
+	root := path.Clean(request.Path)
+	tree, total, err := collectRemoteTree(ctx, files, root, "")
+	if err != nil {
+		return err
+	}
+	localRoot := request.LocalPath
+	if info, err := os.Lstat(localRoot); err == nil {
+		if !info.IsDir() {
+			return model.Errorf("INVALID_ARGUMENT", "local destination %s exists and is not a directory", localRoot)
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(localRoot, 0o755); err != nil {
+			return fmt.Errorf("create download directory: %w", err)
+		}
+	} else {
+		return fmt.Errorf("check download destination: %w", err)
+	}
+	running.mu.Lock()
+	running.snapshot.Total = total
+	running.mu.Unlock()
+	for _, dir := range tree.directories {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Join(localRoot, filepath.FromSlash(dir)), 0o755); err != nil {
+			return fmt.Errorf("create local directory: %w", err)
+		}
+	}
+	var base int64
+	for _, file := range tree.files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		target := filepath.Join(localRoot, filepath.FromSlash(file.rel))
+		if err := e.downloadFile(ctx, files, running, file.remote, target, request.Overwrite, base); err != nil {
+			return err
+		}
+		base += file.size
+	}
+	return nil
+}
+
+type remoteFile struct {
+	remote string
+	rel    string
+	size   int64
+}
+
+type remoteTree struct {
+	directories []string
+	files       []remoteFile
+}
+
+// collectRemoteTree lists the whole remote subtree before any local file is
+// touched, so a mid-listing failure leaves no partial local tree behind.
+func collectRemoteTree(ctx context.Context, files model.Files, remoteDir, relDir string) (remoteTree, int64, error) {
+	var tree remoteTree
+	var total int64
+	children, err := files.List(ctx, remoteDir)
+	if err != nil {
+		return tree, 0, err
+	}
+	for _, child := range children {
+		if err := ctx.Err(); err != nil {
+			return tree, 0, err
+		}
+		if err := validateRemoteEntryName(child.Name); err != nil {
+			return tree, 0, err
+		}
+		rel := child.Name
+		if relDir != "" {
+			rel = relDir + "/" + child.Name
+		}
+		remote := joinRemote(remoteDir, child.Name)
+		if child.Directory {
+			tree.directories = append(tree.directories, rel)
+			subtree, subTotal, err := collectRemoteTree(ctx, files, remote, rel)
+			if err != nil {
+				return tree, 0, err
+			}
+			tree.directories = append(tree.directories, subtree.directories...)
+			tree.files = append(tree.files, subtree.files...)
+			total += subTotal
+			continue
+		}
+		tree.files = append(tree.files, remoteFile{remote: remote, rel: rel, size: child.Size})
+		total += child.Size
+	}
+	return tree, total, nil
+}
+
+// joinRemote appends a path fragment to a cleaned absolute remote directory.
+func joinRemote(dir, name string) string {
+	if dir == "/" {
+		return "/" + name
+	}
+	return dir + "/" + name
+}
+
+// validateRemoteEntryName rejects names that could escape the local
+// destination when a remote listing is mirrored onto disk.
+func validateRemoteEntryName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+		return model.Errorf("PROTOCOL_ERROR", "remote listing returned an unsafe entry name %q", name)
+	}
+	return nil
+}
+
+func hasCode(err error, code string) bool {
+	var known *model.Error
+	return errors.As(err, &known) && known.Code == code
 }
 
 func (e *Engine) progress(running *runningOperation, transferred int64) {

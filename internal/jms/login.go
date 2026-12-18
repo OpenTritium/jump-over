@@ -55,7 +55,7 @@ func formValues(body []byte) (map[string]string, []string, string) {
 func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.LoginRequest) (model.AuthStatus, error) {
 	pending := p.pending
 	if pending.form == nil {
-		response, body, err := m.request(ctx, p, http.MethodGet, loginPath, nil, "", false)
+		response, body, err := m.request(ctx, p, http.MethodGet, loginPath, nil, "")
 		if err != nil {
 			return model.AuthStatus{}, err
 		}
@@ -77,7 +77,7 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 				if err != nil || imageURL.Host != p.base.Host || imageURL.Scheme != p.base.Scheme {
 					return model.AuthStatus{}, model.Errorf("LOGIN_PROTOCOL_ERROR", "captcha image must belong to the login server")
 				}
-				response, imageBody, err := m.request(ctx, p, http.MethodGet, imageURL.RequestURI(), nil, "", false)
+				response, imageBody, err := m.request(ctx, p, http.MethodGet, imageURL.RequestURI(), nil, "")
 				if err != nil {
 					return model.AuthStatus{}, err
 				}
@@ -119,7 +119,7 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 			return model.AuthStatus{}, model.Errorf("MFA_REQUIRED", "this MFA method requires the server's interactive browser flow")
 		}
 		form := url.Values{"csrfmiddlewaretoken": {csrfToken(p)}, "mfa_type": {method}, "code": {request.MFACode}}
-		response, _, err := m.request(ctx, p, http.MethodPost, mfaPath, strings.NewReader(form.Encode()), "application/x-www-form-urlencoded", false)
+		response, _, err := m.request(ctx, p, http.MethodPost, mfaPath, strings.NewReader(form.Encode()), "application/x-www-form-urlencoded")
 		if err != nil {
 			return model.AuthStatus{}, err
 		}
@@ -148,7 +148,7 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 			answerField := strings.TrimSuffix(pending.captchaField, "_0") + "_1"
 			form.Set(answerField, request.Captcha)
 		}
-		response, _, err := m.request(ctx, p, http.MethodPost, loginPath, strings.NewReader(form.Encode()), "application/x-www-form-urlencoded", false)
+		response, _, err := m.request(ctx, p, http.MethodPost, loginPath, strings.NewReader(form.Encode()), "application/x-www-form-urlencoded")
 		if err != nil {
 			return model.AuthStatus{}, err
 		}
@@ -170,7 +170,7 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 			return model.AuthStatus{}, model.Errorf("LOGIN_PROTOCOL_ERROR", "login redirected outside the configured server")
 		}
 		if strings.HasPrefix(target.Path, mfaPath) {
-			response, body, err := m.request(ctx, p, http.MethodGet, target.RequestURI(), nil, "", false)
+			response, body, err := m.request(ctx, p, http.MethodGet, target.RequestURI(), nil, "")
 			if err != nil {
 				return model.AuthStatus{}, err
 			}
@@ -188,7 +188,7 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 			}
 			if method == "sms" || method == "email" {
 				encoded, _ := json.Marshal(map[string]string{"type": method})
-				response, _, err := m.request(ctx, p, http.MethodPost, "/api/v1/authentication/mfa/send-code/", strings.NewReader(string(encoded)), "application/json", false)
+				response, _, err := m.request(ctx, p, http.MethodPost, "/api/v1/authentication/mfa/send-code/", strings.NewReader(string(encoded)), "application/json")
 				if err != nil {
 					return model.AuthStatus{}, err
 				}
@@ -206,7 +206,7 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 		if !strings.Contains(target.Path, "/auth/login/guard/") {
 			break
 		}
-		response, _, err := m.request(ctx, p, http.MethodGet, target.RequestURI(), nil, "", false)
+		response, _, err := m.request(ctx, p, http.MethodGet, target.RequestURI(), nil, "")
 		if err != nil {
 			return model.AuthStatus{}, err
 		}
@@ -232,8 +232,6 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 	}
 	p.pending = nil
 	p.data.Blocked = false
-	p.data.AccessKeyID = ""
-	p.data.AccessKeySecret = ""
 	if err := m.save(p); err != nil {
 		return model.AuthStatus{}, err
 	}

@@ -31,13 +31,6 @@ func (c *cmdEnv) Logout(ctx context.Context, profile string) error {
 	return c.client.Call(ctx, "DELETE", "/v1/auth/"+url.PathEscape(profile), nil, nil)
 }
 
-func (c *cmdEnv) ImportAuth(ctx context.Context, profile, path string) (model.AuthStatus, error) {
-	var st model.AuthStatus
-	body := map[string]string{"profile": profile, "path": path}
-	err := c.client.Call(ctx, "POST", "/v1/auth/import", body, &st)
-	return st, err
-}
-
 func (c *cmdEnv) Assets(ctx context.Context, profile, search string) ([]model.Asset, error) {
 	var assets []model.Asset
 	path := "/v1/assets?profile=" + url.QueryEscape(profile) + "&search=" + url.QueryEscape(search)

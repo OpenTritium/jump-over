@@ -35,18 +35,6 @@ func (s *server) routes() http.Handler {
 		status, err := s.gateway.Login(r.Context(), request)
 		respond(w, status, err)
 	})
-	mux.HandleFunc("POST /v1/auth/import", func(w http.ResponseWriter, r *http.Request) {
-		request, err := decode[struct {
-			Profile string `json:"profile"`
-			Path    string `json:"path"`
-		}](w, r)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		status, err := s.gateway.ImportLegacy(r.Context(), request.Profile, request.Path)
-		respond(w, status, err)
-	})
 	mux.HandleFunc("GET /v1/auth/{profile}", func(w http.ResponseWriter, r *http.Request) {
 		status, err := s.gateway.Status(r.Context(), r.PathValue("profile"))
 		respond(w, status, err)

@@ -189,6 +189,8 @@ func (f *loginFixture) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"count": len(matches), "results": matches})
+	case "/api/v1/perms/users/self/assets/one/":
+		_, _ = fmt.Fprint(w, `{"id":"one","name":"server","address":"127.0.0.1","permed_accounts":[{"id":"acct-1","alias":"ops","name":"ops","username":"ops-user","actions":[{"value":"connect"}]},{"id":"acct-2","alias":"deploy","name":"deploy","username":"deploy-user","actions":[{"value":"connect"}]}],"permed_protocols":[{"name":"sftp","setting":{"sftp_home":"/srv"}}]}`)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
@@ -328,34 +330,41 @@ func TestKeyringFailureDoesNotWritePassword(t *testing.T) {
 	}
 }
 
-func TestLegacyTimestampAndAmbiguousAssets(t *testing.T) {
+func TestResolveAccountByIDOrName(t *testing.T) {
+	fixture := newLoginFixture(t, false)
+	manager, _ := authManager(t, fixture)
+	fixtureLogin(t, manager, fixture, false)
+	for _, selector := range []string{"acct-1", "ops", "ops-user"} {
+		target, err := manager.Resolve(t.Context(), model.OpenRequest{Profile: "default", Asset: "server", Account: selector})
+		if err != nil {
+			t.Fatalf("select account %q: %v", selector, err)
+		}
+		if target.Account.ID != "acct-1" || target.Asset.ID != "one" || target.SFTPRoot != "/srv" {
+			t.Fatalf("resolve %q = %+v", selector, target)
+		}
+	}
+	_, err := manager.Resolve(t.Context(), model.OpenRequest{Profile: "default", Asset: "server"})
+	var failure *model.Error
+	if !errors.As(err, &failure) || failure.Code != "AMBIGUOUS_ACCOUNT" {
+		t.Fatalf("ambiguous account was guessed: %v", err)
+	}
+	if !strings.Contains(failure.Message, "choose an account by id or name") {
+		t.Fatalf("ambiguous account message lost guidance: %q", failure.Message)
+	}
+}
+
+func TestAmbiguousAssetTargetIsNotGuessed(t *testing.T) {
 	fixture := newLoginFixture(t, false)
 	fixture.ambiguous = true
 	manager, _ := authManager(t, fixture)
-	legacy := map[string]any{"base_url": fixture.server.URL, "access_key_id": "fixture-id", "access_key_secret": "fixture-secret", "cookies": []map[string]any{{"name": "jms_sessionid", "value": "expired", "domain": "127.0.0.1", "path": "/", "expires": float64(time.Now().Add(time.Hour).Unix())}}}
-	data, err := json.Marshal(legacy)
-	if err != nil {
-		t.Fatal(err)
+	status := fixtureLogin(t, manager, fixture, false)
+	if !status.WebAuthenticated || !status.APIAuthenticated || status.State != "authenticated" {
+		t.Fatalf("login status is inconsistent: %+v", status)
 	}
-	path := filepath.Join(t.TempDir(), "legacy.json")
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	status, err := manager.ImportLegacy(t.Context(), "default", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status.WebAuthenticated || !status.APIAuthenticated || status.State != "api_only" {
-		t.Fatalf("API and web authentication were conflated: %+v", status)
-	}
-	_, err = manager.Resolve(t.Context(), model.OpenRequest{Profile: "default", Asset: "same"})
+	_, err := manager.Resolve(t.Context(), model.OpenRequest{Profile: "default", Asset: "same"})
 	var failure *model.Error
 	if !errors.As(err, &failure) || failure.Code != "AMBIGUOUS_TARGET" {
 		t.Fatalf("ambiguous target was guessed: %v", err)
-	}
-	_, err = manager.ImportLegacy(t.Context(), "default", path)
-	if !errors.As(err, &failure) || failure.Code != "PROFILE_CONFLICT" {
-		t.Fatalf("existing profile overwritten: %v", err)
 	}
 }
 

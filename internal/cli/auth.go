@@ -16,12 +16,11 @@ import (
 type authCmd struct {
 	Status authStatusCmd `cmd:"" name:"status" help:"Show authentication status for a profile."`
 	Logout logoutCmd     `cmd:"" name:"logout" help:"Clear the saved session of a profile."`
-	Import importCmd     `cmd:"" name:"import" help:"Import legacy auth state JSON (base_url, cookies, headers, access keys)."`
 }
 
 // authHelp prints the auth subcommand overview when invoked as `jump auth`.
 func authHelp(env *cmdEnv) error {
-	env.printf("usage: jump auth <status|logout|import> — login lives at top level: `jump login`")
+	env.printf("usage: jump auth <status|logout> — login lives at top level: `jump login`")
 	return nil
 }
 
@@ -45,11 +44,6 @@ type authStatusCmd struct {
 
 type logoutCmd struct {
 	Profile string `default:"default" help:"Auth profile name."`
-}
-
-type importCmd struct {
-	Profile string `default:"default" help:"Auth profile name."`
-	Path    string `arg:"" help:"Path to legacy auth state JSON (base_url, cookies, headers, access_key_id, access_key_secret)."`
 }
 
 func (c *loginCmd) Run(env *cmdEnv) error {
@@ -184,14 +178,6 @@ func (c *logoutCmd) Run(env *cmdEnv) error {
 		return err
 	}
 	return env.emit(map[string]any{"logged_out": true, "profile": c.Profile})
-}
-
-func (c *importCmd) Run(env *cmdEnv) error {
-	status, err := env.ImportAuth(env.ctx, c.Profile, c.Path)
-	if err != nil {
-		return err
-	}
-	return env.emit(status)
 }
 
 // ---------------- terminal input (never argv, never echoed) ----------------

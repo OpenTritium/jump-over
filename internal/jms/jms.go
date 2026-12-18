@@ -7,12 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -204,7 +202,7 @@ func (m *Manager) baseStatus(p *profile) model.AuthStatus {
 }
 
 func (m *Manager) verifyLocked(ctx context.Context, p *profile) error {
-	response, body, err := m.request(ctx, p, http.MethodGet, sessionPath, nil, "", false)
+	response, body, err := m.request(ctx, p, http.MethodGet, sessionPath, nil, "")
 	if err != nil {
 		return err
 	}
@@ -281,14 +279,8 @@ func (m *Manager) Status(ctx context.Context, name string) (model.AuthStatus, er
 		status.Message = model.PublicError(webErr).Message
 	}
 	status.APIAuthenticated = status.WebAuthenticated
-	if p.data.AccessKeyID != "" {
-		response, _, apiErr := m.apiLocked(ctx, p, http.MethodGet, profilePath, nil)
-		status.APIAuthenticated = apiErr == nil && response.StatusCode == http.StatusOK
-	}
 	if status.WebAuthenticated {
 		status.State = "authenticated"
-	} else if status.APIAuthenticated && status.State != "needs_input" {
-		status.State = "api_only"
 	}
 	return status, nil
 }
@@ -362,7 +354,7 @@ type responseInfo struct {
 	Header     http.Header
 }
 
-func (m *Manager) request(ctx context.Context, p *profile, method, path string, input io.Reader, contentType string, signed bool) (*responseInfo, []byte, error) {
+func (m *Manager) request(ctx context.Context, p *profile, method, path string, input io.Reader, contentType string) (*responseInfo, []byte, error) {
 	request, err := http.NewRequestWithContext(ctx, method, p.data.BaseURL+path, input)
 	if err != nil {
 		return nil, nil, err
@@ -380,9 +372,6 @@ func (m *Manager) request(ctx context.Context, p *profile, method, path string, 
 		if cookie.Name == "jms_csrftoken" {
 			request.Header.Set("X-CSRFToken", cookie.Value)
 		}
-	}
-	if signed {
-		signRequest(request, p.data.AccessKeyID, p.data.AccessKeySecret)
 	}
 	response, err := p.client.Do(request)
 	if err != nil {
@@ -426,65 +415,4 @@ func statusError(response *responseInfo, path string) error {
 		code = "NOT_FOUND"
 	}
 	return model.Errorf(code, "server returned HTTP %d for %s", response.StatusCode, strings.SplitN(path, "?", 2)[0])
-}
-
-func (m *Manager) ImportLegacy(ctx context.Context, name, path string) (model.AuthStatus, error) {
-	if name == "" {
-		name = "default"
-	}
-	if !profileName.MatchString(name) {
-		return model.AuthStatus{}, model.Errorf("INVALID_ARGUMENT", "invalid profile name")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return model.AuthStatus{}, fmt.Errorf("read legacy authentication state: %w", err)
-	}
-	var legacy struct {
-		BaseURL         string            `json:"base_url"`
-		Cookies         []legacyCookie    `json:"cookies"`
-		AccessKeyID     string            `json:"access_key_id"`
-		AccessKeySecret string            `json:"access_key_secret"`
-		Headers         map[string]string `json:"headers"`
-	}
-	if err := json.Unmarshal(data, &legacy); err != nil {
-		return model.AuthStatus{}, model.Errorf("INVALID_ARGUMENT", "invalid legacy authentication file")
-	}
-	cookies := make([]*http.Cookie, 0, len(legacy.Cookies))
-	for _, saved := range legacy.Cookies {
-		cookie, err := saved.cookie()
-		if err != nil {
-			return model.AuthStatus{}, err
-		}
-		cookies = append(cookies, cookie)
-	}
-	p, err := m.makeProfile(profileData{Name: name, BaseURL: legacy.BaseURL, Cookies: cookies, AccessKeyID: legacy.AccessKeyID, AccessKeySecret: legacy.AccessKeySecret, OrgID: legacy.Headers["X-JMS-ORG"]})
-	if err != nil {
-		return model.AuthStatus{}, err
-	}
-	p.mu.Lock()
-	response, body, err := m.apiLocked(ctx, p, http.MethodGet, profilePath, nil)
-	if err == nil && response.StatusCode == http.StatusOK {
-		var user struct {
-			Username string `json:"username"`
-		}
-		if json.Unmarshal(body, &user) == nil {
-			p.data.Username = user.Username
-		}
-	}
-	p.mu.Unlock()
-	if err != nil {
-		return model.AuthStatus{}, err
-	}
-	m.mu.Lock()
-	if existing := m.profiles[name]; existing != nil {
-		m.mu.Unlock()
-		return model.AuthStatus{}, model.Errorf("PROFILE_CONFLICT", "profile already exists; use another name or log out first")
-	}
-	if err := m.save(p); err != nil {
-		m.mu.Unlock()
-		return model.AuthStatus{}, err
-	}
-	m.profiles[name] = p
-	m.mu.Unlock()
-	return m.Status(ctx, name)
 }
