@@ -2,7 +2,7 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.2.0] - 2026-12-19
 
 ### Added
 
@@ -59,5 +59,6 @@
 - 移除 `jump auth import` 命令及 `/v1/auth/import` 本地接口、`Manager.ImportLegacy` 与 `internal/jms/legacy.go`。
 - 移除仅服务于旧配置导入的 Access Key 兼容路径：`access_key_id` / `access_key_secret` 存储字段、HMAC 签名请求逻辑与 `api_only` 认证状态分支。登录态统一通过 `jump login` 建立，并由 daemon 维护。
 
+[0.2.0]: https://github.com/OpenTritium/jump-over/releases/tag/v0.2.0
 [0.1.2]: https://github.com/OpenTritium/jump-over/releases/tag/v0.1.2
 [0.1.1]: https://github.com/OpenTritium/jump-over/releases/tag/v0.1.1
