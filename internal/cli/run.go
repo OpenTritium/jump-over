@@ -185,7 +185,7 @@ func (c *readCmd) Run(env *cmdEnv) error {
 	}
 	opID := c.Operation
 	if opID == "" {
-		latest, err := latestOperationID(env, id)
+		latest, err := env.client.LatestOperationID(env.ctx, id)
 		if err != nil {
 			return err
 		}
@@ -199,17 +199,4 @@ func (c *readCmd) Run(env *cmdEnv) error {
 		return err
 	}
 	return operationExit(env, op)
-}
-
-// latestOperationID finds the newest operation of a session from the event
-// log; used when `read` is called without an explicit operation.
-func latestOperationID(env *cmdEnv, id string) (string, error) {
-	page, err := env.Events(env.ctx, id, 0, 100)
-	if err != nil {
-		return "", err
-	}
-	if latest := page.LatestOperationID(); latest != "" {
-		return latest, nil
-	}
-	return "", failure("no operations recorded for session %s yet", id)
 }

@@ -71,6 +71,7 @@ type loginFixture struct {
 	valid     atomic.Bool
 	reject    atomic.Bool
 	mfa       bool
+	captcha   bool
 	logins    atomic.Int32
 	probes    atomic.Int32
 	ambiguous bool
@@ -119,18 +120,27 @@ func (f *loginFixture) decrypt(encoded string) (string, error) {
 
 func (f *loginFixture) serve(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
+	case "/captcha/image/":
+		_, _ = w.Write([]byte("fixture image"))
 	case loginPath:
 		if r.Method == http.MethodGet {
 			der, _ := x509.MarshalPKIXPublicKey(&f.private.PublicKey)
 			public := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 			http.SetCookie(w, &http.Cookie{Name: "jms_public_key", Value: public, Path: "/"})
 			http.SetCookie(w, &http.Cookie{Name: "jms_csrftoken", Value: "csrf-fixture", Path: "/"})
+			if f.captcha {
+				_, _ = fmt.Fprint(w, `<img class="captcha" src="/captcha/image/"><input name="captcha_0" value="fixture-key"><input name="captcha_1">`)
+			}
 			_, _ = fmt.Fprint(w, `<form><input name="csrfmiddlewaretoken" value="csrf-fixture"></form>`)
 			return
 		}
 		f.logins.Add(1)
 		if err := r.ParseForm(); err != nil {
 			w.WriteHeader(400)
+			return
+		}
+		if f.captcha && (r.Form.Get("captcha_0") != "fixture-key" || r.Form.Get("captcha_1") != "answer") {
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		password, err := f.decrypt(r.Form.Get("password"))
@@ -290,6 +300,67 @@ func TestRejectedSavedPasswordStopsAutomaticLogin(t *testing.T) {
 	}
 }
 
+func TestRejectedSessionHidesCookieExpiryUntilInteractiveRenewal(t *testing.T) {
+	fixture := newLoginFixture(t, false)
+	manager, _ := authManager(t, fixture)
+	initial := fixtureLogin(t, manager, fixture, true)
+	if initial.ExpiresAt == nil {
+		t.Fatal("verified login lost its expiry")
+	}
+	p, _ := manager.get("default")
+	p.verified = time.Time{}
+	fixture.valid.Store(false)
+	fixture.reject.Store(true)
+	for range 2 {
+		status, err := manager.Status(t.Context(), "default")
+		if err != nil || status.State != "auth_required" || status.ExpiresAt != nil || !strings.Contains(status.Message, "paused") {
+			t.Fatalf("rejected session reports a usable cookie: %+v, %v", status, err)
+		}
+	}
+	fixture.reject.Store(false)
+	if _, err := manager.Login(t.Context(), model.LoginRequest{}); err == nil || fixture.logins.Load() != 2 {
+		t.Fatal("retried rejected credentials without fresh input")
+	}
+	status, err := manager.Login(t.Context(), model.LoginRequest{Password: fixture.password})
+	if err != nil || !status.WebAuthenticated || status.ExpiresAt == nil || fixture.logins.Load() != 3 {
+		t.Fatalf("local renewal failed: %+v, %v", status, err)
+	}
+}
+
+func TestCaptchaResumesOnceAndRemovesImage(t *testing.T) {
+	for _, action := range []string{"answer", "reject", "logout"} {
+		t.Run(action, func(t *testing.T) {
+			fixture := newLoginFixture(t, true)
+			fixture.captcha = true
+			manager, _ := authManager(t, fixture)
+			challenge := fixtureLogin(t, manager, fixture, false)
+			status, err := manager.Status(t.Context(), "default")
+			if err != nil || status.NeedsInput != "captcha" || status.CaptchaPath != challenge.CaptchaPath || fixture.logins.Load() != 0 {
+				t.Fatalf("lost pending captcha: %+v, %v", status, err)
+			}
+			if _, err := os.Stat(status.CaptchaPath); err != nil {
+				t.Fatal(err)
+			}
+			if action == "logout" {
+				if err := manager.Logout(t.Context(), "default"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				next, err := manager.Login(t.Context(), model.LoginRequest{Captcha: action})
+				if action == "answer" && (err != nil || next.NeedsInput != "mfa" || next.CaptchaPath != "") {
+					t.Fatalf("wrong next challenge: %+v, %v", next, err)
+				}
+				if action == "reject" && (err == nil || model.PublicError(err).Code != "INVALID_CREDENTIALS") {
+					t.Fatalf("incorrect answer accepted: %v", err)
+				}
+			}
+			if _, err := os.Stat(challenge.CaptchaPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("spent captcha still on disk: %v", err)
+			}
+		})
+	}
+}
+
 func TestMFAContinuesPendingLogin(t *testing.T) {
 	fixture := newLoginFixture(t, true)
 	manager, _ := authManager(t, fixture)
@@ -297,7 +368,11 @@ func TestMFAContinuesPendingLogin(t *testing.T) {
 	if status.State != "needs_input" || status.NeedsInput != "mfa" {
 		t.Fatalf("MFA challenge lost: %+v", status)
 	}
-	status, err := manager.Login(t.Context(), model.LoginRequest{Profile: "default", MFAType: "otp", MFACode: "123456"})
+	status, err := manager.Status(t.Context(), "default")
+	if err != nil || status.NeedsInput != "mfa" || status.ExpiresAt != nil || fixture.logins.Load() != 1 {
+		t.Fatalf("status changed pending MFA: %+v, %v", status, err)
+	}
+	status, err = manager.Login(t.Context(), model.LoginRequest{Profile: "default", MFAType: "otp", MFACode: "123456"})
 	if err != nil {
 		t.Fatal(err)
 	}

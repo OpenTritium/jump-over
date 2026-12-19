@@ -2,13 +2,13 @@
 
 针对 JumpServer MCP(`mcp__magpie_jumpserver__*`)的实测问题记录。
 测试环境:JumpServer `http://192.168.100.56:50080`,资产 `4090`(192.168.100.56),账号 `4090-ai`,transport `native`。
-测试日期:2026-12-18。格式:**ID / 状态 / 严重度 / 位置 / 现象 / 复现 / 影响 / 建议**。
+首轮测试日期为 2026-12-18。J5–J8 使用隔离的本地登录、终端和 MCP 环境复现。
 
 ## 测试结论(先看这里)
 
 核心链路**可靠可用**:会话生命周期(open/run/wait/read/status/close)、cwd/env 跨 run 持久化、单文件 SFTP(mkdir/ls/stat/put/get/mv/rm + 覆盖与 rm 保护)、交互 `input`(喂给交互式 `read` 成功)、`interrupt`/`cancel`(exit_code 130 / state cancelled)、错误路径(坏资产/坏会话/坏操作均返回清晰的 `NOT_FOUND`)。
 
-共记录 **4 个问题**:2 个功能缺陷(J1/J2)、1 个宿主侧缓存不一致(J3)、1 个误报并顺带改进文案(J4)。J1/J2 已在 `v0.1.1` 修复;J3 非本仓库缺陷;J4 复核后关闭。
+J1/J2 已在 `v0.1.1` 修复，J3 属于宿主缓存问题，J4 复核后关闭。J5–J8 的修复尚未发布。
 
 ---
 
@@ -57,13 +57,38 @@
 - **现象**:一资产多账号且未指定账号时报 `AMBIGUOUS_ACCOUNT`,列出候选 `name / username (id)`。
 - **复核**:`--account` 实际同时匹配账号 id、alias、name、username;实测 `session_open --asset f3cdeaa4-… --account 4090-ai` 成功开会话(原报告"仅接受 id"不成立)。`AMBIGUOUS_ACCOUNT` 文案已改为 `choose an account by id or name: ...`;新增 `TestResolveAccountByIDOrName` 覆盖按 id/name/username 选择与歧义报错。
 
+## J5 — 终端图像输出需要用户自行定位图片文件
+
+- **状态**　已修复，待发布
+- **复现**　在登录验证码阶段，旧版只提示打开文件。让命令在文字中输出 Kitty Graphics、iTerm2 内联图片或 Sixel 时，MCP 只返回包含控制序列的文本。
+- **修复**　交互式 `jump login` 自动选择终端图像协议，也可用 `--captcha-protocol` 指定。常规终端可以直接查看字符图。MCP 将远端内联图像作为附件返回，保留文字和操作状态。`watch` 在同一批内合并分片，命令预览截断时可从保留事件恢复图像。
+- **边界**　只接收内联图像数据。不会按远端给出的文件名打开本机文件，也不会向 MCP 提交登录凭据。
+
+## J6 — 登录过期后按提示执行 `jump login` 仍无法输入密码
+
+- **状态**　已修复，待发布
+- **复现**　已有 profile 的网页登录过期且未保存密码。执行 `jump login` 再次得到 `AUTH_REQUIRED`。登录被拒后，`auth_status` 仍可能显示将来的到期时间。
+- **修复**　沿用 profile 中的服务器和用户名，在本地终端明确提示输入密码。待处理的验证码或 MFA 可直接继续。仅已验证登录显示到期时间，被拒的保存密码保持暂停，直到本地登录成功。
+
+## J7 — 长会话中 `read` 默认读到旧命令
+
+- **状态**　已修复，待发布
+- **复现**　会话已有超过 100 条事件时运行一条新命令，省略操作 ID 读取结果，旧版只检查首批事件。
+- **修复**　CLI 与 MCP 都按事件游标查询最近的操作，避免把旧输出或旧图片当成当前结果。
+
+## J8 — `watch` 仅订阅输出时错过停止条件
+
+- **状态**　已修复，待发布
+- **复现**　同时指定 `types=operation.output` 与 `until_operation`。旧版会跳过目标操作的结束事件，继续收取后续命令的输出。
+- **修复**　结束条件独立于显示过滤器。MCP 的 `last_cursor` 包含已处理但未显示的结束事件。
+
 ---
 
-## 附:已验证正常的部分(不作为 issue)
+## 附录：首轮实测记录
 
 | 能力 | 结果 |
 |---|---|
-| `auth_status` | API 认证有效,`state: api_only`(web 登录过期,不影响 API/会话功能) |
+| `auth_status` | 首轮使用的 `api_only` 已在 v0.1.1 移除，当前版本使用网页登录态。 |
 | `assets` | 5 台资产正常列出 |
 | 会话生命周期 | open → run → wait(有界)→ read → interrupt → cancel → close 全通 |
 | 长命令 | `run` 15s 等待预算后返回 `running` + operation_id,`wait --timeout-ms` 恢复等待,输出/退出码正确 |

@@ -171,6 +171,41 @@ func (c *Client) startSocketUnit(ctx context.Context) bool {
 	return start.Run() == nil
 }
 
+// EventPages visits retained history up to the current end of the log or
+// until visit returns false. It never waits for new output.
+func (c *Client) EventPages(ctx context.Context, sessionID string, visit func(model.EventPage) bool) error {
+	const limit = 256
+	var after uint64
+	for {
+		var page model.EventPage
+		path := fmt.Sprintf("/v1/sessions/%s/events?after=%d&limit=%d", url.PathEscape(sessionID), after, limit)
+		if err := c.Call(ctx, http.MethodGet, path, nil, &page); err != nil {
+			return err
+		}
+		if !visit(page) || len(page.Events) < limit || page.NextCursor <= after {
+			return nil
+		}
+		after = page.NextCursor
+	}
+}
+
+func (c *Client) LatestOperationID(ctx context.Context, sessionID string) (string, error) {
+	var latest string
+	err := c.EventPages(ctx, sessionID, func(page model.EventPage) bool {
+		if id := page.LatestOperationID(); id != "" {
+			latest = id
+		}
+		return true
+	})
+	if err != nil {
+		return "", err
+	}
+	if latest == "" {
+		return "", fmt.Errorf("no operations recorded for session %s yet", sessionID)
+	}
+	return latest, nil
+}
+
 func (c *Client) Watch(ctx context.Context, sessionID string, after uint64, callback func(model.Event) error) error {
 	path := "/v1/sessions/" + url.PathEscape(sessionID) + "/watch?after=" + strconv.FormatUint(after, 10)
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://jumpover"+path, nil)

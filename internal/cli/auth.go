@@ -26,17 +26,18 @@ func authHelp(env *cmdEnv) error {
 }
 
 type loginCmd struct {
-	Profile       string   `default:"default" help:"Auth profile name."`
-	BaseURL       string   `help:"JumpServer base URL (required for a fresh login)."`
-	Username      string   `help:"JumpServer username (required for a fresh login)."`
-	PasswordStdin bool     `help:"Read the password as one line from stdin instead of the terminal (never from argv)."`
-	Remember      bool     `help:"Store the password in the system keyring for automatic re-login."`
-	OrgID         string   `help:"Organization id for multi-org deployments."`
-	MFAType       string   `help:"Retry: MFA type from 'jump auth status' (only needed when several types are offered)."`
-	MFACode       string   `help:"Retry: MFA verification code."`
-	Captcha       string   `help:"Retry: captcha answer for the image referenced by 'jump auth status'."`
-	Validate      bool     `help:"Validate only: do not prompt; report the current status or pending challenge."`
-	Timeout       duration `default:"2m" help:"Overall budget for the interactive login flow."`
+	Profile         string   `default:"default" help:"Auth profile name."`
+	BaseURL         string   `help:"JumpServer base URL (required for a new profile)."`
+	Username        string   `help:"JumpServer username (required for a new profile)."`
+	PasswordStdin   bool     `help:"Read the password as one line from stdin instead of the terminal (never from argv)."`
+	Remember        bool     `help:"Store the password in the system keyring for automatic re-login."`
+	OrgID           string   `help:"Organization id for multi-org deployments."`
+	MFAType         string   `help:"Retry: MFA type from 'jump auth status' (only needed when several types are offered)."`
+	MFACode         string   `help:"Retry: MFA verification code."`
+	Captcha         string   `help:"Retry: answer a pending captcha challenge."`
+	CaptchaProtocol string   `default:"auto" enum:"auto,kitty,iterm2,sixel,text,none" help:"Display the login captcha using auto, kitty, iterm2, sixel, text, or none (path only)."`
+	Validate        bool     `help:"Validate only: do not prompt; report the current status or pending challenge."`
+	Timeout         duration `default:"2m" help:"Overall budget for the interactive login flow."`
 }
 
 type authStatusCmd struct {
@@ -58,58 +59,77 @@ func (c *loginCmd) Run(env *cmdEnv) error {
 		MFACode:  c.MFACode,
 		Captcha:  c.Captcha,
 	}
-	if c.PasswordStdin {
-		line, err := readStdinLine()
+	var status model.AuthStatus
+	var err error
+	resume := req.MFACode != "" || req.Captcha != "" || req.MFAType != ""
+	if c.Validate || (!resume && !c.PasswordStdin && req.BaseURL == "" && req.Username == "") {
+		status, err = env.AuthStatus(env.ctx, req.Profile)
 		if err != nil {
 			return err
 		}
-		req.Password = line
-	} else if !c.Validate && freshLogin(&req) {
-		terminal := terminalFor()
-		if terminal == nil {
-			return failure("no terminal available for the password prompt; rerun on a terminal or use --password-stdin")
-		}
-		pw, err := terminal.ReadPassword()
-		if err != nil {
-			return err
-		}
-		req.Password = pw
-	}
-	deadline := time.Now().Add(c.Timeout.Duration())
-	for {
-		status, err := env.Login(env.ctx, req)
-		if err != nil {
-			return err
-		}
-		if err := env.emit(status); err != nil {
-			return err
-		}
-		if status.State != "needs_input" {
+		if c.Validate || (status.WebAuthenticated && (!c.Remember || status.Remembered) && c.OrgID == "") {
+			if err := env.emit(status); err != nil {
+				return err
+			}
+			if status.State == "needs_input" {
+				return authChallenge(&status)
+			}
+			if !status.WebAuthenticated {
+				return model.Errorf("AUTH_REQUIRED", "run jump login locally%s", messageSuffix(status.Message))
+			}
 			return nil
 		}
-		if c.Validate || time.Now().After(deadline) || env.ctx.Err() != nil {
-			return authChallenge(&status)
+		req.BaseURL, req.Username = status.BaseURL, status.Username
+	}
+	if c.PasswordStdin {
+		req.Password, err = readStdinLine()
+	} else if !resume && status.State != "needs_input" {
+		if req.BaseURL == "" || req.Username == "" {
+			return usageFailure("for a new profile run jump login --base-url <url> --username <user>")
 		}
-		env.printf("%s", challengePrompt(status))
-		terminal := terminalFor()
-		if terminal == nil {
-			return failure("no terminal available for the challenge prompt")
+		req.Password, err = readPassword(req.Username, req.BaseURL)
+	}
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(c.Timeout.Duration())
+	if status.State != "needs_input" {
+		status, err = env.Login(env.ctx, req)
+		req.Password = ""
+		if err != nil {
+			return err
 		}
-		answer, err := terminal.ReadLine()
+	}
+	for status.State == "needs_input" {
+		if time.Now().After(deadline) || env.ctx.Err() != nil {
+			return env.pendingChallenge(&status)
+		}
+		tty, err := openTTY()
+		if err != nil {
+			return env.pendingChallenge(&status)
+		}
+		answer, err := readChallenge(tty, status, c.CaptchaProtocol)
+		_ = tty.Close()
 		if err != nil {
 			return err
 		}
 		if answer == "" {
-			return authChallenge(&status)
+			return env.pendingChallenge(&status)
 		}
 		applyChallenge(&req, &status, answer)
+		status, err = env.Login(env.ctx, req)
+		if err != nil {
+			return err
+		}
 	}
+	return env.emit(status)
 }
 
-// freshLogin reports whether this invocation starts a new login rather than
-// resuming a pending MFA/captcha challenge (daemon keeps the pending secret).
-func freshLogin(req *model.LoginRequest) bool {
-	return req.MFACode == "" && req.Captcha == "" && req.MFAType == "" && req.BaseURL != "" && req.Username != ""
+func (c *cmdEnv) pendingChallenge(status *model.AuthStatus) error {
+	if err := c.emit(status); err != nil {
+		return err
+	}
+	return authChallenge(status)
 }
 
 func authChallenge(status *model.AuthStatus) error {
@@ -182,45 +202,30 @@ func (c *logoutCmd) Run(env *cmdEnv) error {
 
 // ---------------- terminal input (never argv, never echoed) ----------------
 
-// terminal is the interactive input contract used by the login flow.
-type terminal interface {
-	ReadPassword() (string, error)
-	ReadLine() (string, error)
-}
-
-func terminalFor() terminal {
-	if tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
-		_ = tty.Close()
-		return ttyTerminal{}
-	}
-	if term.IsTerminal(int(os.Stdin.Fd())) {
-		return ttyTerminal{}
-	}
-	return nil
-}
-
-type ttyTerminal struct{}
-
-func (ttyTerminal) ReadPassword() (string, error) {
+func readPassword(username, baseURL string) (string, error) {
 	tty, err := openTTY()
 	if err != nil {
-		return "", err
+		return "", model.Errorf("AUTH_REQUIRED", "no terminal available for the password prompt; rerun on a terminal or use --password-stdin")
 	}
 	defer tty.Close()
+	fmt.Fprintf(tty, "Password for %q at %q: ", username, baseURL)
 	pw, err := term.ReadPassword(int(tty.Fd()))
 	if err != nil {
 		return "", fmt.Errorf("read password: %w", err)
 	}
 	fmt.Fprintln(tty)
+	if len(pw) == 0 {
+		return "", failure("no password entered")
+	}
 	return string(pw), nil
 }
 
-func (ttyTerminal) ReadLine() (string, error) {
-	tty, err := openTTY()
-	if err != nil {
-		return "", err
+func readChallenge(tty *os.File, status model.AuthStatus, protocol string) (string, error) {
+	if status.NeedsInput == "captcha" && displayCaptcha(tty, status.CaptchaPath, protocol) {
+		fmt.Fprintln(tty, "Enter the characters shown above:")
+	} else {
+		fmt.Fprintln(tty, challengePrompt(status))
 	}
-	defer tty.Close()
 	fmt.Fprint(tty, "> ")
 	sc := bufio.NewScanner(tty)
 	if !sc.Scan() {

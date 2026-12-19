@@ -61,7 +61,7 @@ type runIn struct {
 	WaitMS    int64  `json:"wait_ms,omitempty" jsonschema:"Bounded wait in ms; default 15000. Expiry returns a running handle, it does not stop execution."`
 }
 
-type runOut struct {
+type operationOut struct {
 	Operation model.Operation `json:"operation"`
 }
 
@@ -85,27 +85,15 @@ type readIn struct {
 	WaitMS      int64  `json:"wait_ms,omitempty" jsonschema:"Bounded wait in ms before returning (may return a running handle)."`
 }
 
-type readOut struct {
-	Operation model.Operation `json:"operation"`
-}
-
 type waitIn struct {
 	Session     string `json:"session" jsonschema:"Session id."`
 	OperationID string `json:"operation_id" jsonschema:"Operation id to wait for."`
 	TimeoutMS   int64  `json:"timeout_ms,omitempty" jsonschema:"Bounded wait in ms; default 30000. Expiry returns a running handle."`
 }
 
-type waitOut struct {
-	Operation model.Operation `json:"operation"`
-}
-
 type cancelIn struct {
 	Session     string `json:"session" jsonschema:"Session id."`
 	OperationID string `json:"operation_id" jsonschema:"Operation id to cancel (works for commands and transfers)."`
-}
-
-type cancelOut struct {
-	Operation model.Operation `json:"operation"`
 }
 
 type filesIn struct {
@@ -256,17 +244,17 @@ func (s *serverAdapter) register(server *mcp.Server) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        toolRun,
-		Description: "Run one shell command in a session's persistent shell. Returns an operation; use wait/read for output and exit status. If the outcome is unknown, check read/wait instead of re-running.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in runIn) (*mcp.CallToolResult, runOut, error) {
+		Description: "Run one shell command in a persistent shell. Inline Kitty, iTerm2 and Sixel graphics are returned as images. Use wait/read for unfinished operations. If the outcome is unknown, check read/wait instead of re-running.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in runIn) (*mcp.CallToolResult, operationOut, error) {
 		if in.Command == "" {
-			return nil, runOut{}, fmt.Errorf("invalid arguments: command is required")
+			return nil, operationOut{}, fmt.Errorf("invalid arguments: command is required")
 		}
 		body := model.RunRequest{Command: in.Command, RequestID: in.RequestID, WaitMS: orDefaultInt64(in.WaitMS, 15000)}
 		var op model.Operation
 		if err := s.call(ctx, "POST", "/v1/sessions/"+url.PathEscape(in.Session)+"/run", body, &op); err != nil {
-			return nil, runOut{}, err
+			return nil, operationOut{}, err
 		}
-		return text(runOut{Operation: op})
+		return s.operationResult(ctx, op)
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -294,44 +282,44 @@ func (s *serverAdapter) register(server *mcp.Server) {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        toolRead,
-		Description: "Read one operation's output, exit code and shell context; optional bounded wait.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in readIn) (*mcp.CallToolResult, readOut, error) {
+		Description: "Read one operation's output, inline images, exit code and shell context; optional bounded wait.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in readIn) (*mcp.CallToolResult, operationOut, error) {
 		opID := in.OperationID
 		if opID == "" {
-			latest, err := s.latestOperation(ctx, in.Session)
+			latest, err := s.client.LatestOperationID(ctx, in.Session)
 			if err != nil {
-				return nil, readOut{}, err
+				return nil, operationOut{}, err
 			}
 			opID = latest
 		}
 		op, err := s.waitOperation(ctx, in.Session, opID, in.WaitMS)
 		if err != nil {
-			return nil, readOut{}, err
+			return nil, operationOut{}, err
 		}
-		return text(readOut{Operation: *op})
+		return s.operationResult(ctx, *op)
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        toolWait,
 		Description: "Bounded wait for one operation to finish. Expiry returns the still-running handle: waiting longer is fine, do not assume failure.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in waitIn) (*mcp.CallToolResult, waitOut, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in waitIn) (*mcp.CallToolResult, operationOut, error) {
 		op, err := s.waitOperation(ctx, in.Session, in.OperationID, orDefaultInt64(in.TimeoutMS, 30000))
 		if err != nil {
-			return nil, waitOut{}, err
+			return nil, operationOut{}, err
 		}
-		return text(waitOut{Operation: *op})
+		return s.operationResult(ctx, *op)
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        toolCancel,
 		Description: "Cancel a running operation, including file transfers.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in cancelIn) (*mcp.CallToolResult, cancelOut, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in cancelIn) (*mcp.CallToolResult, operationOut, error) {
 		var op model.Operation
 		path := "/v1/sessions/" + url.PathEscape(in.Session) + "/operations/" + url.PathEscape(in.OperationID) + "/cancel"
 		if err := s.call(ctx, "POST", path, nil, &op); err != nil {
-			return nil, cancelOut{}, err
+			return nil, operationOut{}, err
 		}
-		return text(cancelOut{Operation: op})
+		return s.operationResult(ctx, op)
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -408,19 +396,6 @@ type sessionOut struct {
 	Session model.Session `json:"session"`
 }
 
-// latestOperation finds the newest operation id from the event log.
-func (s *serverAdapter) latestOperation(ctx context.Context, session string) (string, error) {
-	var page model.EventPage
-	path := "/v1/sessions/" + url.PathEscape(session) + "/events?after=0&limit=100"
-	if err := s.call(ctx, "GET", path, nil, &page); err != nil {
-		return "", err
-	}
-	if latest := page.LatestOperationID(); latest != "" {
-		return latest, nil
-	}
-	return "", fmt.Errorf("no operations recorded for session %s yet", session)
-}
-
 // waitOperation reads one operation with an optional bounded server-side wait.
 func (s *serverAdapter) waitOperation(ctx context.Context, session, opID string, waitMS int64) (*model.Operation, error) {
 	path := "/v1/sessions/" + url.PathEscape(session) + "/operations/" + url.PathEscape(opID)
@@ -455,11 +430,10 @@ func (s *serverAdapter) watch(ctx context.Context, in watchIn) (*mcp.CallToolRes
 		}
 	}
 	err := s.client.Watch(deadline, in.Session, in.After, func(ev model.Event) error {
-		if types != nil && !types[ev.Type] {
-			return nil
-		}
-		out.Events = append(out.Events, ev)
 		out.LastCursor = ev.Sequence
+		if types == nil || types[ev.Type] {
+			out.Events = append(out.Events, ev)
+		}
 		if in.UntilOp != "" && ev.OperationID == in.UntilOp && ev.OperationTerminal() {
 			return errWatchDone
 		}
@@ -475,7 +449,7 @@ func (s *serverAdapter) watch(ctx context.Context, in watchIn) (*mcp.CallToolRes
 	default:
 		return nil, watchOut{}, err
 	}
-	return text(out)
+	return s.watchResult(ctx, out)
 }
 
 // errWatchDone stops the daemon stream from inside the callback.

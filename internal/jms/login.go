@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -52,6 +51,13 @@ func formValues(body []byte) (map[string]string, []string, string) {
 	return values, methods, image
 }
 
+func (pending *loginChallenge) clearCaptcha() {
+	if pending.captchaPath != "" {
+		_ = os.Remove(pending.captchaPath)
+		pending.captchaPath = ""
+	}
+}
+
 func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.LoginRequest) (model.AuthStatus, error) {
 	pending := p.pending
 	if pending.form == nil {
@@ -94,13 +100,14 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 					return model.AuthStatus{}, err
 				}
 				if err := file.Close(); err != nil {
+					_ = os.Remove(file.Name())
 					return model.AuthStatus{}, err
 				}
 				pending.captchaPath = file.Name()
 			}
 		}
 	}
-	if pending.captchaPath != "" && request.Captcha == "" && pending.stage != "mfa" {
+	if pending.captchaPath != "" && request.Captcha == "" {
 		pending.stage = "captcha"
 		status := m.baseStatus(p)
 		status.Message = "Enter the answer for the captcha image in the local login command."
@@ -129,6 +136,7 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 		location = response.Header.Get("Location")
 		pending.stage = ""
 	} else {
+		pending.clearCaptcha()
 		var publicKey string
 		for _, cookie := range p.client.Jar.Cookies(p.base) {
 			if cookie.Name == "jms_public_key" {
@@ -143,7 +151,7 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 			return model.AuthStatus{}, err
 		}
 		form := url.Values{"csrfmiddlewaretoken": {csrfToken(p)}, "username": {p.data.Username}, "password": {password}, "auto_login": {"on"}}
-		if pending.captchaPath != "" {
+		if pending.captchaField != "" {
 			form.Set(pending.captchaField, pending.captchaKey)
 			answerField := strings.TrimSuffix(pending.captchaField, "_0") + "_1"
 			form.Set(answerField, request.Captcha)
@@ -227,17 +235,12 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 		}
 		p.data.Remembered = true
 	}
-	if pending.captchaPath != "" {
-		_ = os.Remove(filepath.Clean(pending.captchaPath))
-	}
 	p.pending = nil
 	p.data.Blocked = false
 	if err := m.save(p); err != nil {
 		return model.AuthStatus{}, err
 	}
-	status := m.baseStatus(p)
-	status.State = "authenticated"
-	status.WebAuthenticated = true
+	status := m.authenticatedStatus(p)
 	status.Message = "Login verified. The daemon maintains this profile; sessions survive individual CLI and MCP calls."
 	return status, nil
 }

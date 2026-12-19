@@ -49,7 +49,9 @@ jump auth status
 
 自动化入口可用 `--password-stdin` 读取一行密码。不要把密码放进命令行参数、仓库、MCP 配置或模型对话。
 
-`jump auth status` 报告当前 profile 的登录状态与到期时间；登录态失效时按提示在本地终端重新执行 `jump login`。
+已有 profile 直接运行 `jump login`。登录仍有效时返回当前状态，失效时沿用已有服务器和用户名并提示输入密码。遇到未完成的验证码或 MFA 时继续原来的验证。`jump login --validate` 只报告状态，不提示输入。`jump auth status` 只在登录已验证且服务器提供到期时间时显示 `expires_at`。
+
+验证码图片和提示显示在本地交互终端，stdout 保留给命令结果。默认根据终端环境选择 Kitty Graphics、iTerm2 内联图片或 Sixel。其他常规终端和多路复用器默认用字符显示。可用 `jump login --captcha-protocol=kitty` 指定协议，选项为 `auto`、`kitty`、`iterm2`、`sixel`、`text` 和 `none`。选择 `none`、终端为 `dumb` 或图片无法解码时，提示会保留文件路径。
 
 用 `--profile` 选择不同登录配置。`JUMPOVER_STATE_DIR` 或根参数 `--state-dir` 可切换独立的状态目录。
 
@@ -75,14 +77,14 @@ jump status s_example
 
 ```sh
 jump wait s_example o_example
-jump read s_example --after 0
+jump read s_example o_example
 jump watch s_example --after 0
 jump cancel s_example o_example
 ```
 
 - `wait` 仅等待操作，不设定远端执行寿命。
-- `read` 按游标补读事件；读取不会消耗其他观察者的输出。
-- `watch` 持续输出 NDJSON，供宿主后台任务或 Monitor 使用。
+- `read` 查询指定操作，省略操作 ID 时返回最近一次操作。
+- `watch` 按游标补读并持续输出 NDJSON，供宿主后台任务或 Monitor 使用。`--until-operation` 在目标操作结束时停止，即使显示过滤器排除了结束事件。
 - `input` 发送交互输入；`interrupt` 向前台终端发送 Ctrl-C。取消以远端实际完成记录为准。
 - `request_id` 对重复提交去重；相同 ID 携带不同命令会被拒绝。
 
@@ -163,6 +165,10 @@ flatpak-spawn --host jump mcp serve
 ```
 
 所有宿主共用 daemon 的 session 和操作状态。主动提醒通过 `watch` 接入宿主的后台通知能力；收到协议通知是否能唤醒模型由宿主决定。基础工作流始终可通过 `read`、`wait` 恢复。
+
+`run`、`read`、`wait`、`cancel` 和 `watch` 会将远端程序直接输出的 Kitty Graphics、iTerm2 内联图片及 Sixel 图像作为 MCP 图片附件返回。正文用 `[image 1]` 等标记保留位置，重复图片共用一个附件。远端程序需发送图像数据，单独打印路径或请求读取终端所在机器上的文件不会触发下载。
+
+每次回复最多附带 8 张不同图片，合计最多 4 MiB。单帧上限为 6 MiB，每张图片最多 8,388,608 像素，宽高各不超过 8192。`watch` 在同一批事件内拼接分片。遇到跨批分片，可在结束后按操作 ID 调用 `read`。若命令预览中仍有图片协议标记，MCP 会尝试从保留的事件中恢复总计不超过 6 MiB 的命令输出。历史已回收或超出限制时保留原预览。
 
 密码和 MFA 在本地 CLI 中处理，MCP 工具不接收登录密码。
 

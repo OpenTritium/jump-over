@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"fmt"
 	"net/url"
 	"strconv"
 	"time"
@@ -101,13 +100,6 @@ func (c *cmdEnv) WaitOperation(ctx context.Context, id, opID string, wait time.D
 	var op model.Operation
 	err := c.client.Call(ctx, "GET", path, nil, &op)
 	return &op, err
-}
-
-func (c *cmdEnv) Events(ctx context.Context, id string, after uint64, limit int) (model.EventPage, error) {
-	path := fmt.Sprintf("/v1/sessions/%s/events?after=%d&limit=%d", url.PathEscape(id), after, limit)
-	var page model.EventPage
-	err := c.client.Call(ctx, "GET", path, nil, &page)
-	return page, err
 }
 
 func (c *cmdEnv) Files(ctx context.Context, id string, req model.FileRequest) (model.FileResult, error) {

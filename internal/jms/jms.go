@@ -160,15 +160,19 @@ func (m *Manager) Login(ctx context.Context, request model.LoginRequest) (model.
 	if request.OrgID != "" {
 		p.data.OrgID = request.OrgID
 	}
-	p.data.Blocked = false
+	if request.Password != "" && p.pending != nil && request.Captcha == "" && request.MFAType == "" && request.MFACode == "" {
+		p.pending.clearCaptcha()
+		p.pending = nil
+	}
 	if p.pending == nil {
 		password := request.Password
-		if password == "" && p.data.Remembered {
+		if password == "" && p.data.Remembered && !p.data.Blocked {
 			password, _ = m.secrets.Get(keyringService, credentialName(p))
 		}
 		if password == "" {
 			return model.AuthStatus{}, model.Errorf("AUTH_REQUIRED", "enter your password with jump login locally")
 		}
+		p.verified = time.Time{}
 		p.pending = &loginChallenge{password: password, remember: request.Remember || p.data.Remembered}
 	}
 	status, err := m.loginLocked(ctx, p, request)
@@ -185,17 +189,26 @@ func (m *Manager) Login(ctx context.Context, request model.LoginRequest) (model.
 
 func (m *Manager) baseStatus(p *profile) model.AuthStatus {
 	status := model.AuthStatus{Profile: p.data.Name, BaseURL: p.data.BaseURL, Username: p.data.Username, Remembered: p.data.Remembered, CheckedAt: time.Now().UTC(), State: "auth_required"}
-	for _, cookie := range p.data.Cookies {
-		if strings.Contains(cookie.Name, "sessionid") && !cookie.Expires.IsZero() {
-			expiry := cookie.Expires
-			status.ExpiresAt = &expiry
-		}
-	}
 	if p.pending != nil && p.pending.stage != "" {
 		status.State = "needs_input"
 		status.NeedsInput = p.pending.stage
 		status.MFATypes = p.pending.mfaTypes
 		status.CaptchaPath = p.pending.captchaPath
+	}
+	return status
+}
+
+// Anonymous sessions and login challenges also receive a session cookie.
+// Only a verified session has an authentication expiry to report.
+func (m *Manager) authenticatedStatus(p *profile) model.AuthStatus {
+	status := m.baseStatus(p)
+	status.State = "authenticated"
+	status.WebAuthenticated = true
+	for _, cookie := range p.data.Cookies {
+		if strings.Contains(cookie.Name, "sessionid") && !cookie.Expires.IsZero() {
+			expiry := cookie.Expires
+			status.ExpiresAt = &expiry
+		}
 	}
 	return status
 }
@@ -227,6 +240,9 @@ func (m *Manager) verifyLocked(ctx context.Context, p *profile) error {
 }
 
 func (m *Manager) ensureWebLocked(ctx context.Context, p *profile) error {
+	if p.pending != nil {
+		return model.Errorf("AUTH_REQUIRED", "login requires %s; run jump login locally", p.pending.stage)
+	}
 	if time.Since(p.verified) < 30*time.Second {
 		return nil
 	}
@@ -238,10 +254,10 @@ func (m *Manager) ensureWebLocked(ctx context.Context, p *profile) error {
 	if !errors.As(err, &failure) || failure.Code != "AUTH_REQUIRED" {
 		return err
 	}
-	if p.pending != nil {
-		return model.Errorf("AUTH_REQUIRED", "login requires local user input; run jump login")
+	if p.data.Blocked {
+		return model.Errorf("AUTH_REQUIRED", "the previous login was rejected; automatic re-login is paused until jump login succeeds")
 	}
-	if !p.data.Remembered || p.data.Blocked {
+	if !p.data.Remembered {
 		return err
 	}
 	password, keyErr := m.secrets.Get(keyringService, credentialName(p))
@@ -272,14 +288,11 @@ func (m *Manager) Status(ctx context.Context, name string) (model.AuthStatus, er
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	webErr := m.ensureWebLocked(ctx, p)
+	if webErr == nil {
+		return m.authenticatedStatus(p), nil
+	}
 	status := m.baseStatus(p)
-	status.WebAuthenticated = webErr == nil
-	if webErr != nil {
-		status.Message = model.PublicError(webErr).Message
-	}
-	if status.WebAuthenticated {
-		status.State = "authenticated"
-	}
+	status.Message = model.PublicError(webErr).Message
 	return status, nil
 }
 
@@ -299,6 +312,9 @@ func (m *Manager) Logout(ctx context.Context, name string) error {
 		}
 	}
 	p.client.CloseIdleConnections()
+	if p.pending != nil {
+		p.pending.clearCaptcha()
+	}
 	p.pending = nil
 	p.data.Cookies = nil
 	if err := m.removeProfile(p.data.Name); err != nil {

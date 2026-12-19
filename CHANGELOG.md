@@ -2,6 +2,18 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- 交互式 `jump login` 可直接显示验证码，支持 Kitty Graphics、iTerm2、Sixel 和字符显示，可用 `--captcha-protocol` 手动选择。
+- MCP 命令结果与 `watch` 可返回内联图像附件，同时保留正文、退出码和事件游标。
+
+### Fixed
+
+- `jump login` 可沿用已配置的服务器和用户名重新登录，恢复验证码或 MFA 时无需再次发送密码。认证失败后不再显示未验证会话的到期时间。
+- `read` 省略操作 ID 时可找到首批事件之后的操作。`watch` 在目标操作结束时停止，即使过滤条件只显示输出。
+
 ## [0.1.2] - 2026-12-18
 
 ### Changed

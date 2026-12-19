@@ -55,11 +55,10 @@ func (c *watchCmd) Run(env *cmdEnv) error {
 		defer cancel()
 	}
 	err = env.client.Watch(ctx, id, c.After, func(ev model.Event) error {
-		if !filter.matches(ev) {
-			return nil
-		}
-		if err := env.emitLine(ev); err != nil {
-			return err
+		if filter.matches(ev) {
+			if err := env.emitLine(ev); err != nil {
+				return err
+			}
 		}
 		if filter.until != "" && ev.OperationID == filter.until && ev.OperationTerminal() {
 			return errWatchDone
