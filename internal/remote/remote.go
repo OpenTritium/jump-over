@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -124,8 +125,7 @@ func canFallback(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	var known *model.Error
-	if errors.As(err, &known) {
+	if known, ok := errors.AsType[*model.Error](err); ok {
 		switch known.Code {
 		case "AUTH_REQUIRED", "AUTH_FAILED", "MFA_REQUIRED", "CAPTCHA_REQUIRED",
 			"PERMISSION_DENIED", "HOST_KEY_MISMATCH", "HOST_KEY_REVOKED",
@@ -149,10 +149,8 @@ func cleanRemotePath(raw string) (string, error) {
 	if !strings.HasPrefix(raw, "/") {
 		return "", model.Errorf("INVALID_ARGUMENT", "remote path must be absolute and start with '/'")
 	}
-	for _, part := range strings.Split(raw, "/") {
-		if part == ".." {
-			return "", model.Errorf("INVALID_ARGUMENT", "remote path must not contain '..' components")
-		}
+	if slices.Contains(strings.Split(raw, "/"), "..") {
+		return "", model.Errorf("INVALID_ARGUMENT", "remote path must not contain '..' components")
 	}
 	cleaned := path.Clean(raw)
 	if !strings.HasPrefix(cleaned, "/") {

@@ -427,7 +427,7 @@ func (s *serverAdapter) watch(ctx context.Context, id string, in watchIn) (*mcp.
 	var types map[string]bool
 	if in.Types != "" {
 		types = make(map[string]bool)
-		for _, part := range strings.Split(in.Types, ",") {
+		for part := range strings.SplitSeq(in.Types, ",") {
 			if part = strings.TrimSpace(part); part != "" {
 				types[part] = true
 			}

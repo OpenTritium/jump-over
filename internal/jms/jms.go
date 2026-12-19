@@ -229,8 +229,7 @@ func (m *Manager) Login(ctx context.Context, request model.LoginRequest) (model.
 			p.pending.discard()
 			p.pending = nil
 		}
-		var failure *model.Error
-		if errors.As(err, &failure) && failure.Code == "INVALID_CREDENTIALS" {
+		if failure, ok := errors.AsType[*model.Error](err); ok && failure.Code == "INVALID_CREDENTIALS" {
 			p.data.Blocked = true
 			_ = m.save(p)
 		}
@@ -311,8 +310,7 @@ func (m *Manager) ensureWebLocked(ctx context.Context, p *profile) error {
 	if err == nil {
 		return nil
 	}
-	var failure *model.Error
-	if !errors.As(err, &failure) || failure.Code != "AUTH_REQUIRED" {
+	if failure, ok := errors.AsType[*model.Error](err); !ok || failure.Code != "AUTH_REQUIRED" {
 		return err
 	}
 	if p.data.Blocked {
@@ -336,7 +334,7 @@ func (m *Manager) ensureWebLocked(ctx context.Context, p *profile) error {
 			p.pending.discard()
 			p.pending = nil
 		}
-		if errors.As(loginErr, &failure) && failure.Code == "INVALID_CREDENTIALS" {
+		if failure, ok := errors.AsType[*model.Error](loginErr); ok && failure.Code == "INVALID_CREDENTIALS" {
 			p.data.Blocked = true
 			_ = m.save(p)
 		}
@@ -351,8 +349,7 @@ func (m *Manager) ensureWebLocked(ctx context.Context, p *profile) error {
 func (m *Manager) Status(ctx context.Context, name string) (model.AuthStatus, error) {
 	p, err := m.get(name)
 	if err != nil {
-		var failure *model.Error
-		if !errors.As(err, &failure) || failure.Code != "AUTH_REQUIRED" {
+		if failure, ok := errors.AsType[*model.Error](err); !ok || failure.Code != "AUTH_REQUIRED" {
 			return model.AuthStatus{}, err
 		}
 		return model.AuthStatus{Profile: name, State: "auth_required", CheckedAt: time.Now().UTC()}, nil

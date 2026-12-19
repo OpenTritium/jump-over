@@ -43,7 +43,7 @@ func cleanPolicyText(data []byte) string {
 
 func policySnippet(text, keyword string) string {
 	lowerKeyword := strings.ToLower(keyword)
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -64,7 +64,7 @@ func policySnippet(text, keyword string) string {
 }
 
 func policyLineSuffix(text string, keywords []string) (string, bool) {
-	for _, rawLine := range strings.Split(text, "\n") {
+	for rawLine := range strings.SplitSeq(text, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue

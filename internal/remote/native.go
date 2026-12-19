@@ -71,18 +71,17 @@ func (l *hostKeyStore) verifier() (ssh.HostKeyCallback, func() error, error) {
 		if err == nil {
 			return nil
 		}
-		var keyErr *knownhosts.KeyError
+		keyErr, isKeyErr := errors.AsType[*knownhosts.KeyError](err)
 		switch {
-		case errors.As(err, &keyErr) && len(keyErr.Want) > 0:
+		case isKeyErr && len(keyErr.Want) > 0:
 			return fmt.Errorf("%w: pinned %v, offered %s for %s", errHostKeyMismatch, keyErr.Want, ssh.FingerprintSHA256(key), hostname)
-		case errors.As(err, &keyErr):
+		case isKeyErr:
 			pendMu.Lock()
 			pending = append(pending, candidate{hostname, remote, key})
 			pendMu.Unlock()
 			return nil
 		default:
-			var revoked *knownhosts.RevokedError
-			if errors.As(err, &revoked) {
+			if _, ok := errors.AsType[*knownhosts.RevokedError](err); ok {
 				return fmt.Errorf("%w: %s offered for %s", errHostKeyRevoked, ssh.FingerprintSHA256(key), hostname)
 			}
 			return err
@@ -115,8 +114,7 @@ func (l *hostKeyStore) verifier() (ssh.HostKeyCallback, func() error, error) {
 			if err == nil {
 				continue
 			}
-			var unknown *knownhosts.KeyError
-			if !errors.As(err, &unknown) || len(unknown.Want) != 0 {
+			if unknown, ok := errors.AsType[*knownhosts.KeyError](err); !ok || len(unknown.Want) != 0 {
 				return fmt.Errorf("%w: %s", errHostKeyMismatch, entry.hostname)
 			}
 			line := knownhosts.Line([]string{entry.remote.String()}, entry.key)

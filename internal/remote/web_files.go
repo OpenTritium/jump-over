@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -152,7 +153,7 @@ func (s *webFiles) resolve(ctx context.Context, cleaned string) (elfinderEntry, 
 	if cleaned == "/" {
 		return current, nil
 	}
-	for _, component := range strings.Split(strings.TrimPrefix(cleaned, "/"), "/") {
+	for component := range strings.SplitSeq(strings.TrimPrefix(cleaned, "/"), "/") {
 		_, children, err := s.openDirectory(ctx, current)
 		if err != nil {
 			return elfinderEntry{}, err
@@ -292,10 +293,8 @@ func (s *webFiles) removeEntry(ctx context.Context, hash string) error {
 	if err != nil {
 		return err
 	}
-	for _, removed := range payload.Removed {
-		if removed == hash {
-			return nil
-		}
+	if slices.Contains(payload.Removed, hash) {
+		return nil
 	}
 	return model.Errorf("NATIVE_UNAVAILABLE", "KoKo elFinder did not confirm deletion")
 }
@@ -499,10 +498,8 @@ func (s *webFiles) Remove(ctx context.Context, raw string, recursive bool) error
 	if err != nil {
 		return err
 	}
-	for _, removed := range payload.Removed {
-		if removed == entry.Hash {
-			return nil
-		}
+	if slices.Contains(payload.Removed, entry.Hash) {
+		return nil
 	}
 	return model.Errorf("NATIVE_UNAVAILABLE", "KoKo elFinder did not confirm deletion of %s", cleaned)
 }

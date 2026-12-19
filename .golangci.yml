@@ -13,6 +13,7 @@ linters:
     - errname
     - errorlint
     - makezero
+    - modernize
     - nilerr
     - noctx
     - staticcheck

@@ -64,8 +64,7 @@ func NewServer(sessions sessionEngine, gateway model.Gateway, lifetime string) *
 }
 
 func toolError(err error) error {
-	var merr *model.Error
-	if errors.As(err, &merr) && merr.Code == "AUTH_REQUIRED" {
+	if merr, ok := errors.AsType[*model.Error](err); ok && merr.Code == "AUTH_REQUIRED" {
 		return fmt.Errorf("AUTH_REQUIRED: %s. Authentication is local: ask the user to run `jump login` in a terminal, then retry", merr.Message)
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

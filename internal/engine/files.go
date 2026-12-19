@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -95,7 +96,7 @@ func (e *Engine) Files(ctx context.Context, sessionID string, request model.File
 	}
 	retryable := request.Action == "ls" || request.Action == "stat"
 	var operationErr error
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		files, channelErr := e.fileChannel(ctx, managed)
 		if channelErr != nil {
 			return result, channelErr
@@ -127,8 +128,7 @@ func isFileChannelLost(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	var known *model.Error
-	if errors.As(err, &known) {
+	if known, ok := errors.AsType[*model.Error](err); ok {
 		return known.Code == "SESSION_CLOSED"
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
@@ -390,8 +390,7 @@ func statRemote(ctx context.Context, files model.Files, remotePath string) (mode
 	if err == nil {
 		return info, true, nil
 	}
-	var known *model.Error
-	if errors.As(err, &known) && known.Code == "NOT_FOUND" {
+	if known, ok := errors.AsType[*model.Error](err); ok && known.Code == "NOT_FOUND" {
 		return model.FileInfo{}, false, nil
 	}
 	return model.FileInfo{}, false, err
@@ -576,8 +575,7 @@ func (e *Engine) downloadDirectory(ctx context.Context, files model.Files, runni
 	directories := make([]remoteDirectory, 0, len(tree.directories)+1)
 	directories = append(directories, remoteDirectory{rel: ".", info: rootInfo})
 	directories = append(directories, tree.directories...)
-	for index := len(directories) - 1; index >= 0; index-- {
-		dir := directories[index]
+	for _, dir := range slices.Backward(directories) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

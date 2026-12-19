@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -182,13 +183,7 @@ func (m *Manager) Resolve(ctx context.Context, request model.OpenRequest) (model
 		if name == "" {
 			continue
 		}
-		duplicate := false
-		for _, existing := range target.Protocols {
-			if existing == name {
-				duplicate = true
-				break
-			}
-		}
+		duplicate := slices.Contains(target.Protocols, name)
 		if !duplicate {
 			target.Protocols = append(target.Protocols, name)
 		}

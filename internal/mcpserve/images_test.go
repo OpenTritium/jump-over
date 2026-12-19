@@ -184,7 +184,9 @@ func TestImageResponseLimitPreservesFollowingText(t *testing.T) {
 	var images inlineImages
 	var output strings.Builder
 	for i := range maxImages + 1 {
-		output.WriteString("\x1b_Gf=24,s=1,v=1;" + base64.StdEncoding.EncodeToString([]byte{byte(i), 0, 0}) + "\x1b\\")
+		output.WriteString("\x1b_Gf=24,s=1,v=1;")
+		output.WriteString(base64.StdEncoding.EncodeToString([]byte{byte(i), 0, 0}))
+		output.WriteString("\x1b\\")
 	}
 	output.WriteString("done")
 	text := output.String()

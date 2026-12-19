@@ -16,8 +16,7 @@ func classify(err error) (int, error) {
 	if err == nil {
 		return exitSuccess, nil
 	}
-	var merr *model.Error
-	if errors.As(err, &merr) {
+	if merr, ok := errors.AsType[*model.Error](err); ok {
 		switch merr.Code {
 		case "AUTH_REQUIRED", "MFA_REQUIRED", "CAPTCHA_REQUIRED", "AUTH_FAILED":
 			return exitAuth, err
@@ -27,8 +26,7 @@ func classify(err error) (int, error) {
 			return exitFailure, err
 		}
 	}
-	var ce *cliError
-	if errors.As(err, &ce) {
+	if ce, ok := errors.AsType[*cliError](err); ok {
 		return ce.status, ce.err
 	}
 	return exitFailure, err

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -28,8 +29,7 @@ func Errorf(code, format string, args ...any) *Error {
 }
 
 func PublicError(err error) *Error {
-	var known *Error
-	if errors.As(err, &known) {
+	if known, ok := errors.AsType[*Error](err); ok {
 		return known
 	}
 	return &Error{Code: "INTERNAL_ERROR", Message: err.Error()}
@@ -201,9 +201,9 @@ type EventPage struct {
 
 // LatestOperationID returns the newest operation id in the page.
 func (p EventPage) LatestOperationID() string {
-	for i := len(p.Events) - 1; i >= 0; i-- {
-		if p.Events[i].OperationID != "" {
-			return p.Events[i].OperationID
+	for _, event := range slices.Backward(p.Events) {
+		if event.OperationID != "" {
+			return event.OperationID
 		}
 	}
 	return ""

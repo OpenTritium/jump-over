@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,10 +27,8 @@ func (l *localFiles) resolve(raw string) (string, error) {
 	if raw == "" || !strings.HasPrefix(raw, "/") {
 		return "", model.Errorf("INVALID_ARGUMENT", "remote path must be absolute")
 	}
-	for _, part := range strings.Split(raw, "/") {
-		if part == ".." {
-			return "", model.Errorf("INVALID_ARGUMENT", "remote path must not contain '..' components")
-		}
+	if slices.Contains(strings.Split(raw, "/"), "..") {
+		return "", model.Errorf("INVALID_ARGUMENT", "remote path must not contain '..' components")
 	}
 	cleaned := path.Clean(raw)
 	return filepath.Join(l.root, filepath.FromSlash(strings.TrimPrefix(cleaned, "/"))), nil

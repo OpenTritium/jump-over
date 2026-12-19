@@ -238,8 +238,7 @@ func (n *nativeFiles) symlinkTarget(path string) (string, bool, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return "", false, nil
 	}
-	var status *sftp.StatusError
-	if errors.As(err, &status) {
+	if status, ok := errors.AsType[*sftp.StatusError](err); ok {
 		switch status.FxCode() {
 		case sftp.ErrSSHFxBadMessage, sftp.ErrSSHFxFailure, sftp.ErrSSHFxNoSuchFile, sftp.ErrSSHFxOpUnsupported:
 			return "", false, nil
@@ -296,25 +295,27 @@ func (n *nativeFiles) checkNoSymlinkComponents(cleaned string, includeFinal bool
 		return nil
 	}
 	parts := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
-	prefix := ""
+	var prefix strings.Builder
 	for index, part := range parts {
-		prefix += "/" + part
+		prefix.WriteByte('/')
+		prefix.WriteString(part)
+		current := prefix.String()
 		if index == len(parts)-1 && !includeFinal {
 			break
 		}
-		info, err := n.client.Lstat(prefix)
+		info, err := n.client.Lstat(current)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
-			return convertSFTPError("stat", prefix, err)
+			return convertSFTPError("stat", current, err)
 		}
-		symlink, err := n.pathIsSymlink(prefix, info)
+		symlink, err := n.pathIsSymlink(current, info)
 		if err != nil {
 			return err
 		}
 		if symlink {
-			return symlinkNotAllowed(prefix)
+			return symlinkNotAllowed(current)
 		}
 	}
 	return nil
@@ -805,8 +806,7 @@ func convertSFTPError(op, path string, err error) error {
 	if errors.Is(err, os.ErrExist) {
 		return model.Errorf("ALREADY_EXISTS", "remote path %s already exists", path)
 	}
-	var status *sftp.StatusError
-	if errors.As(err, &status) {
+	if status, ok := errors.AsType[*sftp.StatusError](err); ok {
 		switch status.FxCode() {
 		case sftp.ErrSSHFxPermissionDenied:
 			return model.Errorf("PERMISSION_DENIED", "remote %s of %s was denied", op, path)
