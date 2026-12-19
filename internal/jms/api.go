@@ -43,7 +43,7 @@ func (m *Manager) apiLocked(ctx context.Context, p *profile, method, path string
 		}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return response, nil, statusError(response, path)
+		return response, nil, statusError(response, path, data)
 	}
 	return response, data, nil
 }
@@ -176,9 +176,23 @@ func (m *Manager) Resolve(ctx context.Context, request model.OpenRequest) (model
 		}
 		return model.Target{}, model.Errorf("AMBIGUOUS_ACCOUNT", "choose an account by id or name: %s", strings.Join(candidates, ", "))
 	}
-	target := model.Target{Profile: request.Profile, Asset: detail.Asset, Account: accounts[0]}
+	target := model.Target{Profile: request.Profile, Asset: detail.Asset, Account: accounts[0], Protocols: make([]string, 0, len(detail.Protocols))}
 	for _, protocol := range detail.Protocols {
-		if protocol.Name == "sftp" || protocol.Name == "ssh" {
+		name := strings.ToLower(strings.TrimSpace(protocol.Name))
+		if name == "" {
+			continue
+		}
+		duplicate := false
+		for _, existing := range target.Protocols {
+			if existing == name {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			target.Protocols = append(target.Protocols, name)
+		}
+		if name == "sftp" || name == "ssh" {
 			if protocol.Setting.Root != "" {
 				target.SFTPRoot = protocol.Setting.Root
 			}

@@ -77,10 +77,11 @@ type Account struct {
 }
 
 type Target struct {
-	Profile  string  `json:"profile"`
-	Asset    Asset   `json:"asset"`
-	Account  Account `json:"account"`
-	SFTPRoot string  `json:"sftp_root,omitempty"`
+	Profile   string   `json:"profile"`
+	Asset     Asset    `json:"asset"`
+	Account   Account  `json:"account"`
+	Protocols []string `json:"protocols"`
+	SFTPRoot  string   `json:"sftp_root,omitempty"`
 }
 
 type OpenRequest struct {
@@ -117,9 +118,10 @@ type Session struct {
 }
 
 type RunRequest struct {
-	Command   string `json:"command"`
-	RequestID string `json:"request_id,omitempty"`
-	WaitMS    int64  `json:"wait_ms,omitempty"`
+	Command       string `json:"command"`
+	RequestID     string `json:"request_id,omitempty"`
+	WaitMS        int64  `json:"wait_ms,omitempty"`
+	ConfirmReview bool   `json:"confirm_review,omitempty"`
 }
 
 type InputRequest struct {
@@ -208,13 +210,15 @@ func (p EventPage) LatestOperationID() string {
 }
 
 type FileInfo struct {
-	Name       string    `json:"name"`
-	Path       string    `json:"path"`
-	Size       int64     `json:"size"`
-	Mode       string    `json:"mode"`
-	Directory  bool      `json:"directory"`
-	Symlink    bool      `json:"symlink,omitempty"`
-	ModifiedAt time.Time `json:"modified_at"`
+	Name        string    `json:"name"`
+	Path        string    `json:"path"`
+	Size        int64     `json:"size"`
+	Mode        string    `json:"mode"`
+	Permissions string    `json:"permissions,omitempty"`
+	Directory   bool      `json:"directory"`
+	Symlink     bool      `json:"symlink,omitempty"`
+	LinkTarget  string    `json:"link_target,omitempty"`
+	ModifiedAt  time.Time `json:"modified_at"`
 }
 
 type FileRequest struct {

@@ -10,10 +10,11 @@ import (
 // ---------------- run ----------------
 
 type runCmd struct {
-	Session   string   `arg:"" help:"Session id, or '-' for the only live session."`
-	Command   []string `arg:"" optional:"" passthrough:"" help:"Command tokens; pass them after '--'. One token is used verbatim, several are shell-quoted and joined."`
-	Wait      duration `default:"15s" help:"Bounded wait for completion; a running operation handle is returned on expiry."`
-	RequestID string   `help:"Stable request id so retries are idempotent."`
+	Session       string   `arg:"" help:"Session id, or '-' for the only live session."`
+	Command       []string `arg:"" optional:"" passthrough:"" help:"Command tokens; pass them after '--'. One token is used verbatim, several are shell-quoted and joined."`
+	Wait          duration `default:"15s" help:"Bounded wait for completion; a running operation handle is returned on expiry."`
+	RequestID     string   `help:"Stable request id so retries are idempotent."`
+	ConfirmReview bool     `help:"Submit a command blocked by JumpServer command review to reviewers; otherwise it is cancelled with COMMAND_REVIEW_REQUIRED."`
 }
 
 func (c *runCmd) Run(env *cmdEnv) error {
@@ -22,9 +23,10 @@ func (c *runCmd) Run(env *cmdEnv) error {
 		return err
 	}
 	req := model.RunRequest{
-		Command:   runCommandString(c.Command),
-		RequestID: c.RequestID,
-		WaitMS:    c.Wait.Duration().Milliseconds(),
+		Command:       runCommandString(c.Command),
+		RequestID:     c.RequestID,
+		WaitMS:        c.Wait.Duration().Milliseconds(),
+		ConfirmReview: c.ConfirmReview,
 	}
 	if req.Command == "" {
 		return usageFailure("empty command: pass the command after '--' (or as one quoted string)")

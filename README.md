@@ -89,6 +89,7 @@ jump cancel s_example o_example
 - `watch` 按游标补读并持续输出 NDJSON，供宿主后台任务或 Monitor 使用。`--until-operation` 在目标操作结束时停止，即使显示过滤器排除了结束事件。
 - `input` 发送交互输入；`interrupt` 向前台终端发送 Ctrl-C。取消以远端实际完成记录为准。
 - `request_id` 对重复提交去重；相同 ID 携带不同命令会被拒绝。
+- 交互式 Bash 会话会把单行命令直接作为真实输入行发送，JumpServer 的命令过滤、黑名单和审计能看到原始命令；多行命令仍使用兼容包装。命中 JumpServer 命令拒绝规则时返回 `COMMAND_FORBIDDEN`；命中风险确认提示时取消并返回 `COMMAND_CONFIRMATION_REQUIRED`；命中命令复核时默认取消并返回 `COMMAND_REVIEW_REQUIRED`，显式使用 `--confirm-review`（MCP: `confirm_review=true`）才会提交审核并等待审批结果。
 
 需要多个独立任务并行时创建不同 session。同一 shell 同时运行一个托管前台命令。
 
@@ -104,6 +105,7 @@ jump close s_example
 
 ```sh
 jump fs ls s_example /
+jump fs ls --recursive s_example /srv
 jump fs put s_example ./build.tar /build.tar
 jump fs stat s_example /build.tar
 jump fs get s_example /build.tar ./downloaded.tar
@@ -113,7 +115,9 @@ jump fs put --recursive s_example ./dist /dist
 jump fs get --recursive s_example /dist ./dist-copy
 ```
 
-路径位于 JumpServer 提供的文件根目录中；该根目录可能映射到服务器的 `/tmp` 等位置。上传、下载默认拒绝覆盖，显式使用 `--overwrite` 才允许替换。目录只接受 `--recursive`：上传把本地目录内容镜像到远端目标目录，下载把远端目录树写入本地目标目录；已有目标目录默认拒绝写入，`--overwrite` 才允许合并并替换同名文件。删除任何目录（包括空目录）都需要 `--recursive`。`mv` 默认拒绝已存在的目标；`--overwrite` 仅在通道支持原子替换时生效，否则明确报错。本地和远端符号链接都会被拒绝，不会跟随链接读写或递归删除。文件传输同样返回操作 ID、进度和完成事件。
+路径位于 JumpServer 提供的文件根目录中；该根目录可能映射到服务器的 `/tmp` 等位置。上传、下载默认拒绝覆盖，显式使用 `--overwrite` 才允许替换。上传先写入同目录临时文件，校验大小后再发布；覆盖已有文件时先保留备份并在失败时恢复，避免中断或取消丢掉原文件。下载在本地落盘后保留远端权限位和修改时间。`ls --recursive` 返回所有后代条目而不跟随符号链接；`stat` 与目录列表会包含符号链接的 `link_target`。目录 `get`/`put` 只接受 `--recursive`：上传把本地目录内容镜像到远端目标目录，下载把远端目录树写入本地目标目录；已有目标目录默认拒绝写入，`--overwrite` 才允许合并并替换同名文件。删除任何目录（包括空目录）都需要 `--recursive`。`mv` 默认拒绝已存在的目标；`--overwrite` 仅在通道支持原子替换时生效，否则明确报错。本地和远端符号链接都会被拒绝，不会跟随链接读写或递归删除。文件传输同样返回操作 ID、进度和完成事件。
+
+文件操作会先检查 JumpServer 返回的协议与账号动作权限：`get` 需要 `download`，`put`/`mkdir`/`mv` 需要 `upload`，`rm` 需要 `delete`；缺失时直接返回 `PERMISSION_DENIED`。空闲的 SFTP 通道断开后，`ls`/`stat` 和 `get` 会重开通道重试一次；写操作不会自动重放，避免重复修改远端状态。
 
 原生 SSH/SFTP 与 KoKo 网页通道在连接建立阶段选择；已经派发的操作不会因切换通道而重新执行。
 

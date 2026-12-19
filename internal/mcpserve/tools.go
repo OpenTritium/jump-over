@@ -54,9 +54,10 @@ type sessionsOut struct {
 
 type runIn struct {
 	sessionRef
-	Command   string `json:"command" jsonschema:"Exact shell command; quoting is preserved verbatim."`
-	RequestID string `json:"request_id,omitempty" jsonschema:"Stable id so retries are idempotent."`
-	WaitMS    int64  `json:"wait_ms,omitempty" jsonschema:"Bounded wait in ms; default 15000. Expiry returns a running handle, it does not stop execution."`
+	Command       string `json:"command" jsonschema:"Exact shell command; quoting is preserved verbatim."`
+	RequestID     string `json:"request_id,omitempty" jsonschema:"Stable id so retries are idempotent."`
+	WaitMS        int64  `json:"wait_ms,omitempty" jsonschema:"Bounded wait in ms; default 15000. Expiry returns a running handle, it does not stop execution."`
+	ConfirmReview bool   `json:"confirm_review,omitempty" jsonschema:"Submit a command blocked by JumpServer command review to reviewers. Without it the command is cancelled with COMMAND_REVIEW_REQUIRED."`
 }
 
 type operationOut struct {
@@ -101,7 +102,7 @@ type filesIn struct {
 	Destination string `json:"destination,omitempty" jsonschema:"mv only: absolute remote destination path inside the asset's SFTP virtual root."`
 	LocalPath   string `json:"local_path,omitempty" jsonschema:"get/put only: absolute path on the machine running JumpOver."`
 	Overwrite   bool   `json:"overwrite,omitempty" jsonschema:"Explicitly allow replacing an existing file for put/get, or mv where the transport supports atomic replacement (never implicit)."`
-	Recursive   bool   `json:"recursive,omitempty" jsonschema:"get/put: copy a directory tree by mirroring contents. rm: required to delete any directory, including an empty one, and its contents."`
+	Recursive   bool   `json:"recursive,omitempty" jsonschema:"ls: include descendant entries without following symlinks. get/put: copy a directory tree by mirroring contents. rm: required to delete any directory, including an empty one, and its contents."`
 	Confirm     bool   `json:"confirm,omitempty" jsonschema:"Required true for rm."`
 	WaitMS      int64  `json:"wait_ms,omitempty" jsonschema:"Bounded wait for transfers in ms; default 5000."`
 }
@@ -246,7 +247,7 @@ func (s *serverAdapter) register(server *mcp.Server) {
 		if in.Command == "" {
 			return nil, operationOut{}, fmt.Errorf("invalid arguments: command is required")
 		}
-		body := model.RunRequest{Command: in.Command, RequestID: in.RequestID, WaitMS: orDefaultInt64(in.WaitMS, 15000)}
+		body := model.RunRequest{Command: in.Command, RequestID: in.RequestID, WaitMS: orDefaultInt64(in.WaitMS, 15000), ConfirmReview: in.ConfirmReview}
 		op, err := s.sessions.Run(ctx, id, body)
 		if err != nil {
 			return nil, operationOut{}, toolError(err)
@@ -307,7 +308,7 @@ func (s *serverAdapter) register(server *mcp.Server) {
 
 	addSessionTool(server, s.sessions, &mcp.Tool{
 		Name:        toolFiles,
-		Description: "File operations on the asset via SFTP: ls, stat, get, put, mkdir, mv, rm. get/put transfer between the asset and the machine running JumpOver (local_path must be absolute there). Directory get/put and deleting any directory require recursive=true; rm requires confirm=true; replacing an existing file requires overwrite=true. Symbolic links are rejected rather than followed.",
+		Description: "File operations on the asset via SFTP: ls, stat, get, put, mkdir, mv, rm. get/put transfer between the asset and the machine running JumpOver (local_path must be absolute there). ls with recursive=true lists descendants; directory get/put and deleting any directory require recursive=true; rm requires confirm=true; replacing an existing file requires overwrite=true and uses a staged swap so the original survives failures. Symbolic links are rejected rather than followed.",
 	}, func(ctx context.Context, id string, in filesIn) (*mcp.CallToolResult, filesOut, error) {
 		switch in.Action {
 		case "ls", "stat", "get", "put", "mkdir", "mv", "rm":

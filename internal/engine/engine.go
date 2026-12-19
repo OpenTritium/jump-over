@@ -40,15 +40,43 @@ type managedSession struct {
 	terminal model.Terminal
 	files    model.Files
 	active   *runningOperation
+	rawMode  bool
+	rawReady bool
+	rawToken string
 }
 
 type runningOperation struct {
-	mu       sync.Mutex
-	snapshot model.Operation
-	token    string
-	started  bool
-	preview  outputPreview
-	cancel   context.CancelFunc
+	mu            sync.Mutex
+	snapshot      model.Operation
+	token         string
+	started       bool
+	preview       outputPreview
+	cancel        context.CancelFunc
+	raw           bool
+	command       string
+	confirmReview bool
+	policyState   string
+	policyError   *model.Error
+	policyTail    []byte
+	cancelPolicy  bool
+	begin         chan struct{}
+	beginOnce     sync.Once
+	done          chan struct{}
+	doneOnce      sync.Once
+}
+
+func (r *runningOperation) signalBegin() {
+	if r.begin != nil {
+		r.beginOnce.Do(func() { close(r.begin) })
+	}
+}
+
+func (r *runningOperation) closeDone() {
+	r.doneOnce.Do(func() {
+		if r.done != nil {
+			close(r.done)
+		}
+	})
 }
 
 func New(ctx context.Context, cfg config.Config, database *store.Store, gateway model.Gateway, remote model.Remote) (*Engine, error) {
@@ -120,12 +148,18 @@ func (e *Engine) Open(ctx context.Context, request model.OpenRequest) (model.Ses
 	if err != nil {
 		return model.Session{}, err
 	}
+	if err := checkProtocol(target, "ssh"); err != nil {
+		return model.Session{}, err
+	}
+	if err := checkAccountAction(target, "connect"); err != nil {
+		return model.Session{}, err
+	}
 	terminal, err := e.remote.OpenTerminal(ctx, target, request.Transport, request.Columns, request.Rows)
 	if err != nil {
 		return model.Session{}, err
 	}
 	session := model.Session{ID: "s_" + rand.Text(), Target: target, State: "opening", Transport: terminal.Transport(), ContextReset: true, PreviousSessionID: request.PreviousSessionID, CreatedAt: time.Now().UTC(), Notice: "New shell. Previous cd, exported variables, aliases, and user switching are not inherited. Verify the returned cwd and identity before continuing."}
-	managed := &managedSession{snapshot: session, terminal: terminal}
+	managed := &managedSession{snapshot: session, terminal: terminal, rawToken: rand.Text()}
 	event := model.Event{SessionID: session.ID, Type: "session.opening", Session: &session}
 	if err := e.commit(&session, nil, &event, ""); err != nil {
 		_ = terminal.Close()
@@ -140,7 +174,11 @@ func (e *Engine) Open(ctx context.Context, request model.OpenRequest) (model.Ses
 		_, _ = e.closeSession(session.ID, "startup_write_failed")
 		return model.Session{}, fmt.Errorf("initialize terminal: %w", err)
 	}
-	operation, err := e.submit(managed, model.RunRequest{Command: ":"}, "probe")
+	if _, err := terminal.Write([]byte(rawProbeScript + "\n")); err != nil {
+		_, _ = e.closeSession(session.ID, "startup_write_failed")
+		return model.Session{}, fmt.Errorf("probe shell framing: %w", err)
+	}
+	operation, err := e.submit(managed, model.RunRequest{Command: `printf %s "${__jo_raw:-0}"`}, "probe")
 	if err != nil {
 		_, _ = e.closeSession(session.ID, "startup_failed")
 		return model.Session{}, err
@@ -155,6 +193,9 @@ func (e *Engine) Open(ctx context.Context, request model.OpenRequest) (model.Ses
 		}
 		return model.Session{}, model.Errorf("SHELL_INIT_FAILED", "remote shell did not return verifiable cwd and identity")
 	}
+	managed.mu.Lock()
+	managed.rawMode = strings.TrimSpace(completed.Output) == "1"
+	managed.mu.Unlock()
 	opened, err := e.store.Session(session.ID)
 	if err != nil {
 		return model.Session{}, err
@@ -238,7 +279,26 @@ func (e *Engine) submit(managed *managedSession, request model.RunRequest, kind 
 		return model.Operation{}, model.Errorf("SESSION_BUSY", "session %s is running %s; wait, send interactive input, or interrupt it", managed.snapshot.ID, managed.snapshot.ActiveOperationID)
 	}
 	operation := model.Operation{ID: "o_" + rand.Text(), SessionID: managed.snapshot.ID, Kind: kind, State: "running", Command: request.Command, RequestID: request.RequestID, StartedAt: time.Now().UTC(), Context: managed.snapshot.Context}
-	running := &runningOperation{snapshot: operation, token: rand.Text()}
+	running := &runningOperation{
+		snapshot:      operation,
+		command:       request.Command,
+		confirmReview: request.ConfirmReview,
+		begin:         make(chan struct{}),
+		done:          make(chan struct{}),
+	}
+	raw := managed.rawMode && kind == "command" && rawCommandEligible(request.Command)
+	rawNeedsSetup := false
+	if raw {
+		running.raw = true
+		running.token = managed.rawToken
+		if managed.rawReady {
+			running.started = true
+		} else {
+			rawNeedsSetup = true
+		}
+	} else {
+		running.token = rand.Text()
+	}
 	managed.active = running
 	managed.snapshot.State = "busy"
 	managed.snapshot.ActiveOperationID = operation.ID
@@ -247,6 +307,7 @@ func (e *Engine) submit(managed *managedSession, request model.RunRequest, kind 
 		managed.active = nil
 		managed.snapshot.State = "open"
 		managed.snapshot.ActiveOperationID = ""
+		running.closeDone()
 		managed.mu.Unlock()
 		return model.Operation{}, err
 	}
@@ -258,26 +319,64 @@ func (e *Engine) submit(managed *managedSession, request model.RunRequest, kind 
 	// Terminal writes can backpressure on a busy remote PTY. Never hold the
 	// session state lock across the write: readTerminal needs the same lock to
 	// drain output and release backpressure.
-	if _, err := io.WriteString(terminal, shellScript(request.Command, running.token)); err != nil {
-		running.mu.Lock()
-		changed := !running.snapshot.Terminal()
-		if changed {
-			running.snapshot.State = "unknown"
-			now := time.Now().UTC()
-			running.snapshot.FinishedAt = &now
-			running.snapshot.Error = model.Errorf("DISPATCH_UNCERTAIN", "terminal write failed; the remote command may have started. Inspect the machine before retrying")
-		}
-		operation = running.snapshot
-		running.mu.Unlock()
-		if changed {
-			event := model.Event{SessionID: operation.SessionID, OperationID: operation.ID, Type: "operation.unknown", Operation: &operation}
-			if persistErr := e.commit(nil, &operation, &event, ""); persistErr != nil {
-				return model.Operation{}, errors.Join(err, persistErr)
+	if raw {
+		if rawNeedsSetup {
+			if _, err := io.WriteString(terminal, rawSetupScript(running.token)); err != nil {
+				return e.dispatchUncertain(running, err)
 			}
-			e.workers.Go(func() { _, _ = e.closeSession(operation.SessionID, "dispatch_uncertain") })
+			e.workers.Go(func() { e.deliverRawCommand(terminal, running) })
+			return operation, nil
+		}
+		if _, err := io.WriteString(terminal, request.Command+"\n"); err != nil {
+			return e.dispatchUncertain(running, err)
 		}
 		return operation, nil
 	}
+	if _, err := io.WriteString(terminal, shellScript(request.Command, running.token)); err != nil {
+		return e.dispatchUncertain(running, err)
+	}
+	return operation, nil
+}
+
+func (e *Engine) deliverRawCommand(terminal model.Terminal, running *runningOperation) {
+	select {
+	case <-running.begin:
+	case <-running.done:
+		return
+	case <-e.ctx.Done():
+		return
+	}
+	running.mu.Lock()
+	finished := running.snapshot.Terminal()
+	running.mu.Unlock()
+	if finished {
+		return
+	}
+	if _, err := io.WriteString(terminal, running.command+"\n"); err != nil {
+		_, _ = e.dispatchUncertain(running, err)
+	}
+}
+
+func (e *Engine) dispatchUncertain(running *runningOperation, writeErr error) (model.Operation, error) {
+	running.mu.Lock()
+	changed := !running.snapshot.Terminal()
+	if changed {
+		running.snapshot.State = "unknown"
+		now := time.Now().UTC()
+		running.snapshot.FinishedAt = &now
+		running.snapshot.Error = model.Errorf("DISPATCH_UNCERTAIN", "terminal write failed; the remote command may have started. Inspect the machine before retrying")
+	}
+	operation := running.snapshot
+	running.mu.Unlock()
+	if !changed {
+		return operation, nil
+	}
+	running.closeDone()
+	event := model.Event{SessionID: operation.SessionID, OperationID: operation.ID, Type: "operation.unknown", Operation: &operation}
+	if persistErr := e.commit(nil, &operation, &event, ""); persistErr != nil {
+		return model.Operation{}, errors.Join(writeErr, persistErr)
+	}
+	e.workers.Go(func() { _, _ = e.closeSession(operation.SessionID, "dispatch_uncertain") })
 	return operation, nil
 }
 
@@ -305,23 +404,86 @@ func (e *Engine) readTerminal(managed *managedSession) {
 
 func (e *Engine) output(managed *managedSession, data []byte) {
 	managed.mu.Lock()
-	defer managed.mu.Unlock()
 	if managed.snapshot.State == "closed" || len(data) == 0 {
+		managed.mu.Unlock()
 		return
 	}
 	event := model.Event{SessionID: managed.snapshot.ID, Type: "terminal.output", Text: strings.ToValidUTF8(string(data), "�")}
-	if active := managed.active; active != nil {
-		active.mu.Lock()
-		if active.started {
-			active.preview.append(data)
-			event.OperationID = active.snapshot.ID
+	var active *runningOperation
+	var action *policyAction
+	if current := managed.active; current != nil {
+		active = current
+		current.mu.Lock()
+		if current.started {
+			current.preview.append(data)
+			event.OperationID = current.snapshot.ID
 			event.Type = "operation.output"
 		}
-		active.mu.Unlock()
+		action = inspectPolicyOutput(current, managed.rawReady, data)
+		current.mu.Unlock()
 	}
 	if err := e.commit(nil, nil, &event, ""); err != nil {
 		slog.Error("persist terminal output", "session_id", managed.snapshot.ID, "error", err)
 	}
+	terminal := managed.terminal
+	managed.mu.Unlock()
+	if action != nil && active != nil {
+		e.handlePolicyAction(managed, active, terminal, action)
+	}
+}
+
+func (e *Engine) handlePolicyAction(managed *managedSession, running *runningOperation, terminal model.Terminal, action *policyAction) {
+	e.workers.Go(func() {
+		if len(action.reply) > 0 {
+			if _, err := terminal.Write(action.reply); err != nil {
+				_, _ = e.dispatchUncertain(running, err)
+				return
+			}
+		}
+		if !action.finishNow {
+			return
+		}
+		running.mu.Lock()
+		policyErr := running.policyError
+		running.mu.Unlock()
+		if policyErr != nil {
+			e.completeStoppedOperation(managed, running, "failed", policyErr, nil)
+		}
+	})
+}
+
+func (e *Engine) completeStoppedOperation(managed *managedSession, running *runningOperation, state string, opErr *model.Error, exit *int) {
+	managed.mu.Lock()
+	defer managed.mu.Unlock()
+	if managed.active != running || managed.snapshot.State == "closed" {
+		return
+	}
+	running.mu.Lock()
+	if running.snapshot.Terminal() {
+		running.mu.Unlock()
+		return
+	}
+	now := time.Now().UTC()
+	running.snapshot.State = state
+	running.snapshot.Error = opErr
+	running.snapshot.ExitCode = exit
+	running.snapshot.Notice = ""
+	running.snapshot.FinishedAt = &now
+	running.snapshot.Output, running.snapshot.OutputTruncated = running.preview.snapshot()
+	operation := running.snapshot
+	running.mu.Unlock()
+	managed.snapshot.State = "open"
+	managed.snapshot.ActiveOperationID = ""
+	managed.snapshot.Notice = ""
+	event := model.Event{SessionID: operation.SessionID, OperationID: operation.ID, Type: "operation." + operation.State, Operation: &operation, Session: &managed.snapshot}
+	if err := e.commit(&managed.snapshot, &operation, &event, ""); err != nil {
+		slog.Error("persist stopped operation", "session_id", managed.snapshot.ID, "error", err)
+	}
+	managed.active = nil
+	e.mu.Lock()
+	delete(e.operations, operation.ID)
+	e.mu.Unlock()
+	running.closeDone()
 }
 
 func (e *Engine) control(managed *managedSession, token, kind string, payload []byte) bool {
@@ -329,12 +491,16 @@ func (e *Engine) control(managed *managedSession, token, kind string, payload []
 	defer managed.mu.Unlock()
 	active := managed.active
 	if active == nil || active.token != token || managed.snapshot.State == "closed" {
-		return false
+		return token == managed.rawToken
 	}
 	active.mu.Lock()
 	defer active.mu.Unlock()
 	if kind == "BEGIN" {
 		active.started = true
+		if active.raw {
+			managed.rawReady = true
+			active.signalBegin()
+		}
 		return true
 	}
 	if kind != "END" {
@@ -346,14 +512,25 @@ func (e *Engine) control(managed *managedSession, token, kind string, payload []
 	}
 	now := time.Now().UTC()
 	verified := &model.ShellContext{CWD: cwd, User: user, UID: uid, VerifiedAt: now}
-	active.snapshot.State = "completed"
-	if exit != 0 {
+	if active.policyError != nil {
 		active.snapshot.State = "failed"
+		active.snapshot.Error = active.policyError
+		active.snapshot.ExitCode = nil
+	} else {
+		active.snapshot.State = "completed"
+		if exit != 0 {
+			active.snapshot.State = "failed"
+		}
+		if active.snapshot.State == "failed" && exit == 130 {
+			active.snapshot.State = "cancelled"
+		}
+		if active.cancelPolicy {
+			active.snapshot.State = "cancelled"
+			exit = 130
+		}
+		active.snapshot.ExitCode = &exit
 	}
-	if active.snapshot.State == "failed" && exit == 130 {
-		active.snapshot.State = "cancelled"
-	}
-	active.snapshot.ExitCode = &exit
+	active.snapshot.Notice = ""
 	active.snapshot.FinishedAt = &now
 	active.snapshot.Context = verified
 	active.snapshot.Output, active.snapshot.OutputTruncated = active.preview.snapshot()
@@ -372,6 +549,7 @@ func (e *Engine) control(managed *managedSession, token, kind string, payload []
 	e.mu.Lock()
 	delete(e.operations, operation.ID)
 	e.mu.Unlock()
+	active.closeDone()
 	return true
 }
 
@@ -495,6 +673,11 @@ func (e *Engine) Cancel(sessionID, operationID string) (model.Operation, error) 
 	}
 	cancel := active.cancel
 	isCommand := active.snapshot.Kind == "command" || active.snapshot.Kind == "probe"
+	reviewPending := active.policyState == "review-pending"
+	if reviewPending {
+		active.cancelPolicy = true
+	}
+	raw := active.raw
 	active.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -502,6 +685,12 @@ func (e *Engine) Cancel(sessionID, operationID string) (model.Operation, error) 
 	if isCommand {
 		if _, err := e.Interrupt(sessionID); err != nil {
 			return model.Operation{}, err
+		}
+		if reviewPending && !raw {
+			if managed, err := e.live(sessionID); err == nil {
+				exit := 130
+				e.completeStoppedOperation(managed, active, "cancelled", nil, &exit)
+			}
 		}
 	}
 	operation, err := e.Operation(sessionID, operationID)
@@ -553,6 +742,7 @@ func (e *Engine) closeSession(sessionID, reason string) (model.Session, error) {
 		e.mu.Lock()
 		delete(e.operations, active.snapshot.ID)
 		e.mu.Unlock()
+		active.closeDone()
 	}
 	snapshot := managed.snapshot
 	event := model.Event{SessionID: sessionID, Type: "session.closed", Session: &snapshot}

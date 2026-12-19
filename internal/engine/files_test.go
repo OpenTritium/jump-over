@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -59,20 +60,27 @@ func (l *localFiles) List(_ context.Context, raw string) ([]model.FileInfo, erro
 		if err != nil {
 			return nil, localRemoteError(full, err)
 		}
-		files = append(files, fileInfoFromLocal(entry.Name(), full, info))
+		file := fileInfoFromLocal(entry.Name(), full, info)
+		if file.Symlink {
+			if target, readErr := os.Readlink(fullLocal); readErr == nil {
+				file.LinkTarget = target
+			}
+		}
+		files = append(files, file)
 	}
 	return files, nil
 }
 
 func fileInfoFromLocal(name, full string, info os.FileInfo) model.FileInfo {
 	return model.FileInfo{
-		Name:       name,
-		Path:       full,
-		Size:       info.Size(),
-		Mode:       info.Mode().String(),
-		Directory:  info.IsDir(),
-		Symlink:    info.Mode()&os.ModeSymlink != 0,
-		ModifiedAt: info.ModTime().UTC(),
+		Name:        name,
+		Path:        full,
+		Size:        info.Size(),
+		Mode:        info.Mode().String(),
+		Permissions: fmt.Sprintf("%04o", info.Mode().Perm()),
+		Directory:   info.IsDir(),
+		Symlink:     info.Mode()&os.ModeSymlink != 0,
+		ModifiedAt:  info.ModTime().UTC(),
 	}
 }
 
@@ -86,7 +94,13 @@ func (l *localFiles) Stat(_ context.Context, raw string) (model.FileInfo, error)
 	if err != nil {
 		return model.FileInfo{}, localRemoteError(raw, err)
 	}
-	return fileInfoFromLocal(path.Base(cleaned), cleaned, info), nil
+	file := fileInfoFromLocal(path.Base(cleaned), cleaned, info)
+	if file.Symlink {
+		if target, readErr := os.Readlink(local); readErr == nil {
+			file.LinkTarget = target
+		}
+	}
+	return file, nil
 }
 
 func (l *localFiles) Read(_ context.Context, raw string) (io.ReadCloser, error) {

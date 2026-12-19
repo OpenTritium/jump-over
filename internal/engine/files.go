@@ -8,9 +8,11 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +32,14 @@ func (e *Engine) Files(ctx context.Context, sessionID string, request model.File
 	transport := managed.snapshot.Transport
 	managed.mu.Unlock()
 	result := model.FileResult{SessionID: sessionID, Account: target.Account.Username, Root: target.SFTPRoot, Transport: transport, Notice: "File operations use the session login account and the file channel's root. Shell sudo/su and cd do not change this file identity or path scope."}
+	if err := checkProtocol(target, "sftp"); err != nil {
+		return result, err
+	}
+	if action := fileActionPermission(request.Action); action != "" {
+		if err := checkAccountAction(target, action); err != nil {
+			return result, err
+		}
+	}
 	if request.Path == "" {
 		return result, model.Errorf("INVALID_ARGUMENT", "remote path is required")
 	}
@@ -49,36 +59,113 @@ func (e *Engine) Files(ctx context.Context, sessionID string, request model.File
 	default:
 		return result, model.Errorf("INVALID_ARGUMENT", "unknown file action %q", request.Action)
 	}
+	if request.Action == "mv" && request.Destination == "" {
+		return result, model.Errorf("INVALID_ARGUMENT", "rename destination is required")
+	}
+	if request.Action == "rm" && !request.Confirm {
+		return result, model.Errorf("CONFIRM_REQUIRED", "deletion requires confirm=true")
+	}
 	managed.filesMu.Lock()
 	defer managed.filesMu.Unlock()
-	files, err := e.fileChannel(ctx, managed)
+	execute := func(files model.Files) error {
+		switch request.Action {
+		case "ls":
+			if request.Recursive {
+				entries, listErr := listTree(ctx, files, request.Path, 0)
+				result.Files = entries
+				return listErr
+			}
+			entries, listErr := files.List(ctx, request.Path)
+			result.Files = entries
+			return listErr
+		case "stat":
+			info, statErr := files.Stat(ctx, request.Path)
+			if statErr == nil {
+				result.File = &info
+			}
+			return statErr
+		case "mkdir":
+			return files.Mkdir(ctx, request.Path)
+		case "mv":
+			return files.Rename(ctx, request.Path, request.Destination, request.Overwrite)
+		case "rm":
+			return files.Remove(ctx, request.Path, request.Recursive)
+		}
+		return nil
+	}
+	retryable := request.Action == "ls" || request.Action == "stat"
+	var operationErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		files, channelErr := e.fileChannel(ctx, managed)
+		if channelErr != nil {
+			return result, channelErr
+		}
+		result.Transport = files.Transport()
+		operationErr = execute(files)
+		if operationErr == nil || !isFileChannelLost(operationErr) {
+			break
+		}
+		e.discardFileChannel(managed, files)
+		if !retryable || attempt == 1 {
+			break
+		}
+		result.Files = nil
+		result.File = nil
+	}
+	return result, operationErr
+}
+
+func (e *Engine) discardFileChannel(managed *managedSession, stale model.Files) {
+	if stale == nil || managed.files != stale {
+		return
+	}
+	_ = stale.Close()
+	managed.files = nil
+}
+
+func isFileChannelLost(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var known *model.Error
+	if errors.As(err, &known) {
+		return known.Code == "SESSION_CLOSED"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "connection lost")
+}
+
+const maxListDepth = 64
+
+func listTree(ctx context.Context, files model.Files, dir string, depth int) ([]model.FileInfo, error) {
+	if depth > maxListDepth {
+		return nil, model.Errorf("INVALID_ARGUMENT", "recursive listing exceeded %d directory levels", maxListDepth)
+	}
+	entries, err := files.List(ctx, dir)
 	if err != nil {
-		return result, err
+		return nil, err
 	}
-	result.Transport = files.Transport()
-	switch request.Action {
-	case "ls":
-		result.Files, err = files.List(ctx, request.Path)
-	case "stat":
-		var info model.FileInfo
-		info, err = files.Stat(ctx, request.Path)
-		if err == nil {
-			result.File = &info
+	result := make([]model.FileInfo, 0, len(entries))
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-	case "mkdir":
-		err = files.Mkdir(ctx, request.Path)
-	case "mv":
-		if request.Destination == "" {
-			return result, model.Errorf("INVALID_ARGUMENT", "rename destination is required")
+		result = append(result, entry)
+		if entry.Directory && !entry.Symlink {
+			childPath := entry.Path
+			if childPath == "" {
+				childPath = joinRemote(path.Clean(dir), entry.Name)
+			}
+			children, err := listTree(ctx, files, childPath, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, children...)
 		}
-		err = files.Rename(ctx, request.Path, request.Destination, request.Overwrite)
-	case "rm":
-		if !request.Confirm {
-			return result, model.Errorf("CONFIRM_REQUIRED", "deletion requires confirm=true")
-		}
-		err = files.Remove(ctx, request.Path, request.Recursive)
 	}
-	return result, err
+	return result, nil
 }
 
 // The caller holds filesMu for the channel's whole operation so close and
@@ -125,10 +212,29 @@ func (e *Engine) transfer(managed *managedSession, request model.FileRequest) (m
 		managed.filesMu.Lock()
 		files, transferErr := e.fileChannel(transferContext, managed)
 		if transferErr == nil {
-			if request.Action == "put" {
-				transferErr = e.upload(transferContext, files, running, request)
-			} else {
+			for attempt := 0; ; attempt++ {
+				if request.Action == "put" {
+					transferErr = e.upload(transferContext, files, running, request)
+					if transferErr != nil && isFileChannelLost(transferErr) {
+						e.discardFileChannel(managed, files)
+					}
+					break
+				}
 				transferErr = e.download(transferContext, files, running, request)
+				if transferErr == nil || attempt == 1 || transferContext.Err() != nil || !isFileChannelLost(transferErr) {
+					if transferErr != nil && isFileChannelLost(transferErr) {
+						e.discardFileChannel(managed, files)
+					}
+					break
+				}
+				e.discardFileChannel(managed, files)
+				running.mu.Lock()
+				running.snapshot.Transferred = 0
+				running.mu.Unlock()
+				files, transferErr = e.fileChannel(transferContext, managed)
+				if transferErr != nil {
+					break
+				}
 			}
 		}
 		managed.filesMu.Unlock()
@@ -145,6 +251,7 @@ func (e *Engine) transfer(managed *managedSession, request model.FileRequest) (m
 		}
 		completed := running.snapshot
 		running.mu.Unlock()
+		running.closeDone()
 		event := model.Event{SessionID: completed.SessionID, OperationID: completed.ID, Type: "operation." + completed.State, Operation: &completed}
 		if err := e.commit(nil, &completed, &event, ""); err != nil {
 			slog.Error("persist transfer completion", "operation_id", completed.ID, "error", err)
@@ -347,15 +454,40 @@ func (e *Engine) download(ctx context.Context, files model.Files, running *runni
 		if !request.Recursive {
 			return model.Errorf("INVALID_ARGUMENT", "download source %s is a directory; set recursive=true to download its contents", request.Path)
 		}
-		return e.downloadDirectory(ctx, files, running, request)
+		return e.downloadDirectory(ctx, files, running, request, info)
 	}
 	running.mu.Lock()
 	running.snapshot.Total = info.Size
 	running.mu.Unlock()
-	return e.downloadFile(ctx, files, running, request.Path, request.LocalPath, request.Overwrite, 0)
+	return e.downloadFile(ctx, files, running, request.Path, request.LocalPath, request.Overwrite, 0, info)
 }
 
-func (e *Engine) downloadFile(ctx context.Context, files model.Files, running *runningOperation, remotePath, localPath string, overwrite bool, base int64) error {
+func parsePermissions(raw string) (fs.FileMode, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	parsed, err := strconv.ParseUint(raw, 8, 32)
+	if err != nil {
+		return 0, false
+	}
+	return fs.FileMode(parsed).Perm(), true
+}
+
+func applyDownloadMetadata(path string, info model.FileInfo) error {
+	if mode, ok := parsePermissions(info.Permissions); ok {
+		if err := os.Chmod(path, mode); err != nil {
+			return fmt.Errorf("apply permissions to %s: %w", path, err)
+		}
+	}
+	if !info.ModifiedAt.IsZero() {
+		if err := os.Chtimes(path, info.ModifiedAt, info.ModifiedAt); err != nil {
+			return fmt.Errorf("apply modification time to %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+func (e *Engine) downloadFile(ctx context.Context, files model.Files, running *runningOperation, remotePath, localPath string, overwrite bool, base int64, info model.FileInfo) error {
 	source, err := files.Read(ctx, remotePath)
 	if err != nil {
 		return err
@@ -368,12 +500,18 @@ func (e *Engine) downloadFile(ctx context.Context, files model.Files, running *r
 	staging := destination.Name()
 	defer func() { _ = os.Remove(staging) }()
 	reader := &progressReader{ctx: ctx, source: source, update: func(count int64) { e.progress(running, base+count) }}
-	_, copyErr := io.Copy(destination, reader)
+	copied, copyErr := io.Copy(destination, reader)
 	closeErr := destination.Close()
 	if err := errors.Join(copyErr, closeErr); err != nil {
 		return fmt.Errorf("download file: %w", err)
 	}
+	if copied != info.Size {
+		return fmt.Errorf("download file: transferred %d of %d bytes: %w", copied, info.Size, io.ErrUnexpectedEOF)
+	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := applyDownloadMetadata(staging, info); err != nil {
 		return err
 	}
 	if overwrite {
@@ -393,7 +531,7 @@ func (e *Engine) downloadFile(ctx context.Context, files model.Files, running *r
 	return nil
 }
 
-func (e *Engine) downloadDirectory(ctx context.Context, files model.Files, running *runningOperation, request model.FileRequest) error {
+func (e *Engine) downloadDirectory(ctx context.Context, files model.Files, running *runningOperation, request model.FileRequest, rootInfo model.FileInfo) error {
 	root := path.Clean(request.Path)
 	tree, total, err := collectRemoteTree(ctx, files, root, "")
 	if err != nil {
@@ -418,7 +556,7 @@ func (e *Engine) downloadDirectory(ctx context.Context, files model.Files, runni
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := os.MkdirAll(filepath.Join(localRoot, filepath.FromSlash(dir)), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(localRoot, filepath.FromSlash(dir.rel)), 0o755); err != nil {
 			return fmt.Errorf("create local directory: %w", err)
 		}
 	}
@@ -428,22 +566,46 @@ func (e *Engine) downloadDirectory(ctx context.Context, files model.Files, runni
 			return err
 		}
 		target := filepath.Join(localRoot, filepath.FromSlash(file.rel))
-		if err := e.downloadFile(ctx, files, running, file.remote, target, request.Overwrite, base); err != nil {
+		if err := e.downloadFile(ctx, files, running, file.remote, target, request.Overwrite, base, file.info); err != nil {
 			return err
 		}
 		base += file.size
 	}
+	// Apply directory metadata deepest-first so writing children does not
+	// overwrite remote mtimes and read-only modes do not block extraction.
+	directories := make([]remoteDirectory, 0, len(tree.directories)+1)
+	directories = append(directories, remoteDirectory{rel: ".", info: rootInfo})
+	directories = append(directories, tree.directories...)
+	for index := len(directories) - 1; index >= 0; index-- {
+		dir := directories[index]
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		local := localRoot
+		if dir.rel != "." {
+			local = filepath.Join(localRoot, filepath.FromSlash(dir.rel))
+		}
+		if err := applyDownloadMetadata(local, dir.info); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+type remoteDirectory struct {
+	rel  string
+	info model.FileInfo
 }
 
 type remoteFile struct {
 	remote string
 	rel    string
 	size   int64
+	info   model.FileInfo
 }
 
 type remoteTree struct {
-	directories []string
+	directories []remoteDirectory
 	files       []remoteFile
 }
 
@@ -473,7 +635,7 @@ func collectRemoteTree(ctx context.Context, files model.Files, remoteDir, relDir
 			return tree, 0, model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", remote)
 		}
 		if child.Directory {
-			tree.directories = append(tree.directories, rel)
+			tree.directories = append(tree.directories, remoteDirectory{rel: rel, info: child})
 			subtree, subTotal, err := collectRemoteTree(ctx, files, remote, rel)
 			if err != nil {
 				return tree, 0, err
@@ -483,7 +645,7 @@ func collectRemoteTree(ctx context.Context, files model.Files, remoteDir, relDir
 			total += subTotal
 			continue
 		}
-		tree.files = append(tree.files, remoteFile{remote: remote, rel: rel, size: child.Size})
+		tree.files = append(tree.files, remoteFile{remote: remote, rel: rel, size: child.Size, info: child})
 		total += child.Size
 	}
 	return tree, total, nil

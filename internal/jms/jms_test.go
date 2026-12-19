@@ -65,16 +65,17 @@ func (s *memorySecrets) Delete(service, user string) error {
 }
 
 type loginFixture struct {
-	server    *httptest.Server
-	private   *rsa.PrivateKey
-	password  string
-	valid     atomic.Bool
-	reject    atomic.Bool
-	mfa       bool
-	captcha   bool
-	logins    atomic.Int32
-	probes    atomic.Int32
-	ambiguous bool
+	server          *httptest.Server
+	private         *rsa.PrivateKey
+	password        string
+	valid           atomic.Bool
+	reject          atomic.Bool
+	mfa             bool
+	captcha         bool
+	logins          atomic.Int32
+	probes          atomic.Int32
+	ambiguous       bool
+	connectionError string
 }
 
 func newLoginFixture(t *testing.T, mfa bool) *loginFixture {
@@ -198,7 +199,15 @@ func (f *loginFixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"count": len(matches), "results": matches})
 	case "/api/v1/perms/users/self/assets/one/":
-		_, _ = fmt.Fprint(w, `{"id":"one","name":"server","address":"127.0.0.1","permed_accounts":[{"id":"acct-1","alias":"ops","name":"ops","username":"ops-user","actions":[{"value":"connect"}]},{"id":"acct-2","alias":"deploy","name":"deploy","username":"deploy-user","actions":[{"value":"connect"}]}],"permed_protocols":[{"name":"sftp","setting":{"sftp_home":"/srv"}}]}`)
+		_, _ = fmt.Fprint(w, `{"id":"one","name":"server","address":"127.0.0.1","permed_accounts":[{"id":"acct-1","alias":"ops","name":"ops","username":"ops-user","actions":[{"value":"connect"},{"value":"download"}]},{"id":"acct-2","alias":"deploy","name":"deploy","username":"deploy-user","actions":[{"value":"connect"}]}],"permed_protocols":[{"name":"ssh","setting":{}},{"name":"sftp","setting":{"sftp_home":"/srv"}}]}`)
+	case connectionTokenPath:
+		if f.connectionError != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprint(w, f.connectionError)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
@@ -489,6 +498,9 @@ func TestResolveAccountByIDOrName(t *testing.T) {
 		if target.Account.ID != "acct-1" || target.Asset.ID != "one" || target.SFTPRoot != "/srv" {
 			t.Fatalf("resolve %q = %+v", selector, target)
 		}
+		if strings.Join(target.Protocols, ",") != "ssh,sftp" || strings.Join(target.Account.Actions, ",") != "connect,download" {
+			t.Fatalf("resolve %q lost permission metadata: protocols=%v actions=%v", selector, target.Protocols, target.Account.Actions)
+		}
 	}
 	_, err := manager.Resolve(t.Context(), model.OpenRequest{Profile: "default", Asset: "server"})
 	var failure *model.Error
@@ -539,6 +551,25 @@ func TestAssetsSearchFiltersNamesAndAddresses(t *testing.T) {
 				t.Fatalf("search %q returned unrelated assets: %+v", test.search, assets)
 			}
 		})
+	}
+}
+
+func TestConnectionApprovalErrorIncludesServerDetail(t *testing.T) {
+	fixture := newLoginFixture(t, false)
+	fixture.connectionError = `{"detail":"Asset access requires ticket approval"}`
+	manager, _ := authManager(t, fixture)
+	fixtureLogin(t, manager, fixture, false)
+	target, err := manager.Resolve(t.Context(), model.OpenRequest{Profile: "default", Asset: "server", Account: "acct-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = manager.Connection(t.Context(), target, "sftp", "sftp_client")
+	var failure *model.Error
+	if !errors.As(err, &failure) || failure.Code != "APPROVAL_REQUIRED" {
+		t.Fatalf("connection approval error = %v, want APPROVAL_REQUIRED", err)
+	}
+	if !strings.Contains(failure.Message, "ticket approval") {
+		t.Fatalf("connection error lost server detail: %q", failure.Message)
 	}
 }
 

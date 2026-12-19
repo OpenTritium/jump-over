@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -496,7 +497,7 @@ func (m *Manager) request(ctx context.Context, p *profile, method, path string, 
 	return metadata, body, nil
 }
 
-func statusError(response *responseInfo, path string) error {
+func statusError(response *responseInfo, path string, body ...[]byte) error {
 	code := "SERVER_ERROR"
 	switch response.StatusCode {
 	case 401:
@@ -506,5 +507,57 @@ func statusError(response *responseInfo, path string) error {
 	case 404:
 		code = "NOT_FOUND"
 	}
-	return model.Errorf(code, "server returned HTTP %d for %s", response.StatusCode, strings.SplitN(path, "?", 2)[0])
+	message := fmt.Sprintf("server returned HTTP %d for %s", response.StatusCode, strings.SplitN(path, "?", 2)[0])
+	detail := ""
+	if len(body) > 0 {
+		detail = responseDetail(body[0])
+		if detail != "" {
+			message += ": " + detail
+		}
+	}
+	lower := strings.ToLower(detail)
+	if strings.Contains(lower, "ticket") || strings.Contains(lower, "approval") || strings.Contains(lower, "review") ||
+		strings.Contains(detail, "工单") || strings.Contains(detail, "审批") || strings.Contains(detail, "复核") {
+		code = "APPROVAL_REQUIRED"
+	}
+	return model.Errorf(code, "%s", message)
+}
+
+// responseDetail extracts a short human-readable JumpServer error message
+// without echoing HTML login pages or unbounded response bodies.
+func responseDetail(body []byte) string {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" || strings.HasPrefix(trimmed, "<") {
+		return ""
+	}
+	var payload map[string]any
+	if json.Unmarshal(body, &payload) == nil {
+		for _, key := range []string{"detail", "message", "msg", "error", "non_field_errors"} {
+			value, ok := payload[key]
+			if !ok {
+				continue
+			}
+			var parts []string
+			switch typed := value.(type) {
+			case string:
+				if strings.TrimSpace(typed) != "" {
+					parts = append(parts, strings.TrimSpace(typed))
+				}
+			case []any:
+				for _, item := range typed {
+					if text, ok := item.(string); ok && strings.TrimSpace(text) != "" {
+						parts = append(parts, strings.TrimSpace(text))
+					}
+				}
+			}
+			if len(parts) > 0 {
+				trimmed = strings.Join(parts, "; ")
+				break
+			}
+		}
+	}
+	if len(trimmed) > 300 {
+		trimmed = trimmed[:300]
+	}
+	return strings.TrimSpace(trimmed)
 }

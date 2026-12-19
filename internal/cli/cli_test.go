@@ -172,6 +172,10 @@ func kongParse(root *rootCmd, args []string) (*kong.Context, error) {
 }
 
 func TestFsRecursiveFlagParsing(t *testing.T) {
+	list := parseForTest(t, []string{"fs", "ls", "s1", "/remote", "--recursive"})
+	if !list.Fs.List.Recursive {
+		t.Fatalf("fs ls flags parsed wrong: %+v", list.Fs.List)
+	}
 	get := parseForTest(t, []string{"fs", "get", "s1", "/remote", "/local", "--recursive"})
 	if !get.Fs.Get.Recursive || get.Fs.Get.Overwrite {
 		t.Fatalf("fs get flags parsed wrong: %+v", get.Fs.Get)
@@ -183,6 +187,10 @@ func TestFsRecursiveFlagParsing(t *testing.T) {
 	move := parseForTest(t, []string{"fs", "mv", "s1", "/source", "/target", "--overwrite"})
 	if !move.Fs.Move.Overwrite {
 		t.Fatalf("fs mv flags parsed wrong: %+v", move.Fs.Move)
+	}
+	run := parseForTest(t, []string{"run", "s1", "--confirm-review", "--", "top"})
+	if !run.Run.ConfirmReview {
+		t.Fatalf("run confirm-review flag parsed wrong: %+v", run.Run)
 	}
 }
 

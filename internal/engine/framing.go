@@ -86,6 +86,27 @@ func shellScript(command, token string) string {
 	return fmt.Sprintf("__jo_done=; __jo_report() { __jo_done=1; trap - INT; printf '\\036JOV1:%s:END:%%s\\000%%s\\000%%s\\000%%s\\037' \"$1\" \"$(id -un)\" \"$(id -u)\" \"$(pwd -P)\"; }; trap '__jo_report 130' INT; printf '\\036JOV1:%s:BEGIN\\037'; eval %s; __jo_status=$?; if [ -z \"$__jo_done\" ]; then __jo_report \"$__jo_status\"; fi; unset -f __jo_report; unset __jo_done __jo_status\n", token, token, quoted)
 }
 
+// rawProbeScript detects shells where a PROMPT_COMMAND hook can frame commands
+// without hiding the user command inside eval. JumpServer's KoKo command
+// filters inspect the input line, so raw single-line commands let policy
+// matching and auditing see the actual command text.
+const rawProbeScript = `__jo_raw=0; case $- in *i*) [ -n "${BASH_VERSION:-}" ] && __jo_raw=1;; esac`
+
+// rawSetupScript installs the PROMPT_COMMAND hook once per session. The hook
+// prints BEGIN after setup and END after each executed command, then stays
+// armed so later commands need no wrapper line.
+func rawSetupScript(token string) string {
+	quoted := "'" + strings.ReplaceAll(token, "'", "'\"'\"'") + "'"
+	return fmt.Sprintf("set +H; bind 'set enable-bracketed-paste off' 2>/dev/null; __jo_token=%s; PS1=; __jo_hook() { __jo_s=$?; if [ \"$__jo_phase\" = arming ]; then __jo_phase=armed; printf '\\036JOV1:%%s:BEGIN\\037' \"$__jo_token\"; elif [ \"$__jo_phase\" = armed ]; then printf '\\036JOV1:%%s:END:%%s\\000%%s\\000%%s\\000%%s\\037' \"$__jo_token\" \"$__jo_s\" \"$(id -un)\" \"$(id -u)\" \"$(pwd -P)\"; fi; }; __jo_phase=arming; PROMPT_COMMAND=__jo_hook\n", quoted)
+}
+
+// rawCommandEligible reports whether a command can be sent directly as one
+// shell input line. Multi-line commands keep the eval wrapper because bash
+// runs PROMPT_COMMAND between separate input lines.
+func rawCommandEligible(command string) bool {
+	return command != "" && !strings.ContainsAny(command, "\r\n")
+}
+
 func parseCompletion(payload []byte) (int, string, string, string, bool) {
 	parts := bytes.SplitN(payload, []byte{0}, 4)
 	if len(parts) != 4 {

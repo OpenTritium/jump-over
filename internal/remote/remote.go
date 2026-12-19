@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/OpenTritium/jump-over/internal/config"
 	"github.com/OpenTritium/jump-over/internal/model"
@@ -19,9 +20,11 @@ const (
 )
 
 type Factory struct {
-	cfg     config.Config
-	gateway model.Gateway
-	hosts   *hostKeyStore
+	cfg               config.Config
+	gateway           model.Gateway
+	hosts             *hostKeyStore
+	keepAliveInterval time.Duration
+	keepAliveTimeout  time.Duration
 }
 
 // New returns a remote factory backed by gateway for ephemeral credentials.
@@ -32,7 +35,7 @@ func New(cfg config.Config, gateway model.Gateway) (*Factory, error) {
 	if strings.TrimSpace(cfg.KnownHosts) == "" {
 		return nil, errors.New("remote: known hosts path is required")
 	}
-	factory := &Factory{cfg: cfg, gateway: gateway, hosts: &hostKeyStore{path: cfg.KnownHosts}}
+	factory := &Factory{cfg: cfg, gateway: gateway, hosts: &hostKeyStore{path: cfg.KnownHosts}, keepAliveInterval: 30 * time.Second, keepAliveTimeout: 10 * time.Second}
 	return factory, nil
 }
 
@@ -126,7 +129,7 @@ func canFallback(err error) bool {
 		switch known.Code {
 		case "AUTH_REQUIRED", "AUTH_FAILED", "MFA_REQUIRED", "CAPTCHA_REQUIRED",
 			"PERMISSION_DENIED", "HOST_KEY_MISMATCH", "HOST_KEY_REVOKED",
-			"INVALID_ARGUMENT", "NOT_FOUND", "CONFIRM_REQUIRED", "SESSION_LIMIT":
+			"APPROVAL_REQUIRED", "INVALID_ARGUMENT", "NOT_FOUND", "CONFIRM_REQUIRED", "SESSION_LIMIT":
 			return false
 		}
 		return known.Retryable || known.Code == "NATIVE_UNAVAILABLE" || known.Code == "INTERNAL_ERROR"

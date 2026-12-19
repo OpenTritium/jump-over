@@ -21,8 +21,9 @@ type fsCmd struct {
 }
 
 type fsListCmd struct {
-	Session string `arg:"" help:"Session id (or '-')."`
-	Path    string `arg:"" default:"/" help:"Absolute remote path (inside the asset's SFTP virtual root)."`
+	Session   string `arg:"" help:"Session id (or '-')."`
+	Path      string `arg:"" default:"/" help:"Absolute remote path (inside the asset's SFTP virtual root)."`
+	Recursive bool   `help:"Include descendants recursively; read-only and never follows symlinks."`
 }
 
 func (c *fsListCmd) Run(env *cmdEnv) error {
@@ -30,7 +31,7 @@ func (c *fsListCmd) Run(env *cmdEnv) error {
 	if err != nil {
 		return err
 	}
-	res, err := env.Files(env.ctx, id, model.FileRequest{Action: "ls", Path: c.Path})
+	res, err := env.Files(env.ctx, id, model.FileRequest{Action: "ls", Path: c.Path, Recursive: c.Recursive})
 	if err != nil {
 		return err
 	}

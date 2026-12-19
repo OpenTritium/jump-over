@@ -46,6 +46,24 @@ func TestKokoWebSocketURLPreservesEndpointPathAndQuery(t *testing.T) {
 	}
 }
 
+func TestElFinderResponseAcceptsNumericFlagsAndAlias(t *testing.T) {
+	payload := []byte(`{"api":2.105,"cwd":{"name":"Home","hash":"h","mime":"directory","size":20480,"ts":1797664694,"read":1,"write":1},"files":[{"name":"link","hash":"l","mime":"file","size":2,"ts":1797664694,"read":1,"write":0,"alias":"target.txt"}]}`)
+	response, err := decodeResponse(payload)
+	if err != nil {
+		t.Fatalf("decode numeric elFinder flags: %v", err)
+	}
+	if response.CWD == nil || !bool(response.CWD.Read) || !bool(response.CWD.Write) {
+		t.Fatalf("cwd flags not decoded: %+v", response.CWD)
+	}
+	if len(response.Files) != 1 || !bool(response.Files[0].Read) || bool(response.Files[0].Write) {
+		t.Fatalf("file flags not decoded: %+v", response.Files)
+	}
+	info := (&webFiles{}).toFileInfo(response.Files[0], "/link")
+	if info.LinkTarget != "target.txt" {
+		t.Fatalf("alias not mapped to link_target: %+v", info)
+	}
+}
+
 func TestDialKoKoReportsHTTPStatusWithoutFollowingRedirect(t *testing.T) {
 	followedLogin := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

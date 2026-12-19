@@ -135,7 +135,15 @@ func (c *webClient) do(ctx context.Context, request *http.Request) (*elfinderRes
 		}
 		return nil, model.Errorf("NATIVE_UNAVAILABLE", "KoKo elFinder command failed with HTTP %d: %s", response.StatusCode, trimmed)
 	}
-	return decodeResponse(payload)
+	decoded, err := decodeResponse(payload)
+	if err != nil {
+		snippet := strings.Join(strings.Fields(string(payload)), " ")
+		if len(snippet) > 240 {
+			snippet = snippet[:240]
+		}
+		return nil, model.Errorf("NATIVE_UNAVAILABLE", "KoKo elFinder response could not be decoded (%v; HTTP %d, Content-Type %q): %s", err, response.StatusCode, response.Header.Get("Content-Type"), snippet)
+	}
+	return decoded, nil
 }
 
 // stream opens a raw download response body for incremental reading. The

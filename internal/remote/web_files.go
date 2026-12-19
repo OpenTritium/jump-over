@@ -3,6 +3,7 @@ package remote
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,15 +21,34 @@ const (
 	elfinderRequestLimit  = 90 * time.Second
 )
 
+// elfinderFlag accepts both boolean and numeric (0/1) elFinder permission
+// flags. KoKo serializes FileDir.Read/Write as bytes, while some elFinder
+// versions emit JSON booleans.
+type elfinderFlag bool
+
+func (f *elfinderFlag) UnmarshalJSON(data []byte) error {
+	value := strings.Trim(strings.TrimSpace(string(data)), `"`)
+	switch strings.ToLower(value) {
+	case "", "null", "false", "0":
+		*f = false
+	case "true", "1":
+		*f = true
+	default:
+		return fmt.Errorf("invalid elFinder flag %q", value)
+	}
+	return nil
+}
+
 // elfinderEntry is one elFinder hash entry as returned by KoKo.
 type elfinderEntry struct {
-	Name  string `json:"name"`
-	Hash  string `json:"hash"`
-	Mime  string `json:"mime"`
-	Size  int64  `json:"size"`
-	Ts    int64  `json:"ts"`
-	Read  bool   `json:"read"`
-	Write bool   `json:"write"`
+	Name  string       `json:"name"`
+	Hash  string       `json:"hash"`
+	Mime  string       `json:"mime"`
+	Size  int64        `json:"size"`
+	Ts    int64        `json:"ts"`
+	Read  elfinderFlag `json:"read"`
+	Write elfinderFlag `json:"write"`
+	Alias string       `json:"alias"`
 }
 
 // elfinderResponse is the subset of elFinder replies this transport uses.
@@ -175,6 +195,7 @@ func (s *webFiles) toFileInfo(entry elfinderEntry, fullPath string) model.FileIn
 		Mode:       elfinderMode(entry),
 		Directory:  !symlink && entry.Mime == elfinderMimeDirectory,
 		Symlink:    symlink,
+		LinkTarget: entry.Alias,
 		ModifiedAt: time.Unix(entry.Ts, 0).UTC(),
 	}
 }
@@ -198,8 +219,8 @@ func elfinderMode(entry elfinderEntry) string {
 			builder.WriteByte('-')
 		}
 	}
-	write(entry.Read, 'r')
-	write(entry.Write, 'w')
+	write(bool(entry.Read), 'r')
+	write(bool(entry.Write), 'w')
 	builder.WriteString("-")
 	return builder.String()
 }
@@ -261,7 +282,27 @@ func (s *webFiles) Read(ctx context.Context, raw string) (io.ReadCloser, error) 
 	return s.client.download(ctx, s.assetID, entry.Hash)
 }
 
-// Write uploads bytes to a remote file with explicit overwrite semantics.
+func (s *webFiles) renameEntry(ctx context.Context, hash, name string) error {
+	_, err := s.request(ctx, "rename", url.Values{"target": {hash}, "name": {name}})
+	return err
+}
+
+func (s *webFiles) removeEntry(ctx context.Context, hash string) error {
+	payload, err := s.request(ctx, "rm", url.Values{"targets[]": {hash}})
+	if err != nil {
+		return err
+	}
+	for _, removed := range payload.Removed {
+		if removed == hash {
+			return nil
+		}
+	}
+	return model.Errorf("NATIVE_UNAVAILABLE", "KoKo elFinder did not confirm deletion")
+}
+
+// Write uploads bytes to a remote file. Uploads go to a temporary sibling
+// first, then swap into place; overwrite=true keeps a backup until the new
+// file is published and restores it if the swap fails.
 func (s *webFiles) Write(ctx context.Context, raw string, source io.Reader, size int64, overwrite bool) (model.FileInfo, error) {
 	cleaned, err := cleanRemotePath(raw)
 	if err != nil {
@@ -289,17 +330,81 @@ func (s *webFiles) Write(ctx context.Context, raw string, source io.Reader, size
 	if exists && !overwrite {
 		return model.FileInfo{}, model.Errorf("ALREADY_EXISTS", "remote path %s exists; set overwrite=true to replace it", cleaned)
 	}
-	info, hash, err := s.client.upload(ctx, s.client.connectorURL(s.assetID), parent.Hash, name, source, size, cleaned)
+	tempName := "jumpover-" + rand.Text() + "-tmp"
+	tempPath := remoteJoin(parentPath, tempName)
+	info, hash, err := s.client.upload(ctx, s.client.connectorURL(s.assetID), parent.Hash, tempName, source, size, tempPath)
 	if err != nil {
 		return model.FileInfo{}, err
 	}
-	if size > 0 && info.Size != size {
-		// The connector stored fewer bytes than the source advertised. The
-		// partial file is removed so nothing masquerades as complete.
+	cleanupTemp := func() {
 		_, _ = s.request(context.WithoutCancel(ctx), "rm", url.Values{"targets[]": {hash}})
+	}
+	if info.Name != tempName {
+		cleanupTemp()
+		return model.FileInfo{}, model.Errorf("NATIVE_UNAVAILABLE", "KoKo elFinder stored upload as %q instead of %q", info.Name, tempName)
+	}
+	if info.Size != size {
+		cleanupTemp()
 		return model.FileInfo{}, fmt.Errorf("upload %s: connector stored %d of %d bytes", cleaned, info.Size, size)
 	}
-	return info, nil
+	if err := ctx.Err(); err != nil {
+		cleanupTemp()
+		return model.FileInfo{}, err
+	}
+	existing, exists, err = s.findChild(ctx, parent, name)
+	if err != nil {
+		cleanupTemp()
+		return model.FileInfo{}, err
+	}
+	if exists {
+		if elfinderSymlink(existing) {
+			cleanupTemp()
+			return model.FileInfo{}, webSymlinkNotAllowed(cleaned)
+		}
+		if existing.Mime == elfinderMimeDirectory {
+			cleanupTemp()
+			return model.FileInfo{}, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; choose a file path", cleaned)
+		}
+		if !overwrite {
+			cleanupTemp()
+			return model.FileInfo{}, model.Errorf("ALREADY_EXISTS", "remote path %s exists; set overwrite=true to replace it", cleaned)
+		}
+	}
+	if exists {
+		backupName := "jumpover-" + rand.Text() + "-bak"
+		if err := s.renameEntry(ctx, existing.Hash, backupName); err != nil {
+			cleanupTemp()
+			return model.FileInfo{}, err
+		}
+		backup, found, err := s.findChild(ctx, parent, backupName)
+		if err != nil {
+			cleanupTemp()
+			return model.FileInfo{}, err
+		}
+		if !found {
+			cleanupTemp()
+			return model.FileInfo{}, model.Errorf("NATIVE_UNAVAILABLE", "KoKo elFinder lost backup %s during upload swap", backupName)
+		}
+		if err := s.renameEntry(ctx, hash, name); err != nil {
+			restoreErr := s.renameEntry(ctx, backup.Hash, name)
+			cleanupTemp()
+			if restoreErr != nil {
+				return model.FileInfo{}, model.Errorf("NATIVE_UNAVAILABLE", "upload %s failed and backup %s could not be restored: %v", cleaned, backupName, restoreErr)
+			}
+			return model.FileInfo{}, err
+		}
+		if err := s.removeEntry(ctx, backup.Hash); err != nil {
+			return model.FileInfo{}, model.Errorf("NATIVE_UNAVAILABLE", "upload %s succeeded but backup %s could not be removed: %v", cleaned, backupName, err)
+		}
+	} else if err := s.renameEntry(ctx, hash, name); err != nil {
+		cleanupTemp()
+		return model.FileInfo{}, err
+	}
+	final, err := s.resolve(ctx, cleaned)
+	if err != nil {
+		return model.FileInfo{}, err
+	}
+	return s.toFileInfo(final, cleaned), nil
 }
 
 // Mkdir creates one directory; parents must already exist.
@@ -488,7 +593,7 @@ func multipartBody(params url.Values, filename string, source io.Reader, size in
 func decodeResponse(payload []byte) (*elfinderResponse, error) {
 	var response elfinderResponse
 	if err := json.Unmarshal(payload, &response); err != nil {
-		return nil, model.Errorf("NATIVE_UNAVAILABLE", "KoKo elFinder returned a non-JSON response")
+		return nil, fmt.Errorf("decode KoKo elFinder JSON: %w", err)
 	}
 	if len(response.Error) > 0 {
 		var buffer bytes.Buffer

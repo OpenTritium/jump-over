@@ -415,6 +415,37 @@ func TestNativeTerminalRoundTripAndClose(t *testing.T) {
 	}
 }
 
+func TestNativeTerminalKeepAliveKeepsAliveOnUnsupportedRequest(t *testing.T) {
+	gateway := &stubGateway{}
+	host, port := startStubSSH(t, "JMS-token-id", "tokenvalue", true)
+	gateway.connection = func(string, string) (model.Connection, error) {
+		return model.Connection{Host: host, Port: port, TokenID: "token-id", TokenValue: "tokenvalue"}, nil
+	}
+	factory, _ := newTestFactory(t, gateway)
+	factory.keepAliveInterval, factory.keepAliveTimeout = 10*time.Millisecond, 100*time.Millisecond
+	terminal, err := factory.OpenTerminal(t.Context(), testTarget(), "native", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = terminal.Close() })
+	time.Sleep(60 * time.Millisecond)
+	if _, err := terminal.Write([]byte("after-keepalive")); err != nil {
+		t.Fatalf("terminal died after keepalive failure reply: %v", err)
+	}
+	buffer := make([]byte, 256)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		count, err := terminal.Read(buffer)
+		if err != nil {
+			t.Fatalf("terminal closed after keepalive: %v", err)
+		}
+		if strings.Contains(string(buffer[:count]), "after-keepalive") {
+			return
+		}
+	}
+	t.Fatal("echo output missing after keepalive interval")
+}
+
 func TestNativeTerminalRejectsBadDimensions(t *testing.T) {
 	factory, _ := newTestFactory(t, &stubGateway{})
 	if _, err := factory.OpenTerminal(context.Background(), testTarget(), "native", 0, 24); err == nil {

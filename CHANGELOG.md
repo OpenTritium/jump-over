@@ -2,6 +2,25 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- SSH/SFTP 权限预检：`session_open` 检查 `ssh` 协议与 `connect` 动作；文件操作检查 `sftp` 协议并按 `get→download`、`put/mkdir/mv→upload`、`rm→delete` 校验账号动作，缺失时返回带账号、资产、协议/动作的 `PERMISSION_DENIED`。
+- 交互式 Bash 会话使用 `PROMPT_COMMAND` 帧直接发送单行命令，使 JumpServer/KoKo 的命令过滤与审计看到真实命令；多行命令保持兼容包装。识别 KoKo 命令拒绝、风险确认和命令复核提示：拒绝返回 `COMMAND_FORBIDDEN`，风险确认取消并返回 `COMMAND_CONFIRMATION_REQUIRED`，复核默认取消并返回 `COMMAND_REVIEW_REQUIRED`；`run --confirm-review` / MCP `confirm_review=true` 可提交复核并等待审批结果。
+- `jump fs ls --recursive` / MCP `files action=ls recursive=true` 递归列举后代，不跟随符号链接；`stat` 与列表返回 `link_target`，原生 SFTP 返回 `permissions`。
+- 原生 SSH 终端发送 OpenSSH `keepalive` 活性探测，失联时及时关闭并暴露为 EOF；SFTP 通道丢失后对 `ls`/`stat`/`get` 自动重开通道重试一次，写操作不自动重放。
+
+### Fixed
+
+- KoKo Web SFTP 正确解析 elFinder `read`/`write` 数值标志并映射 `alias` 为 `link_target`，修复真实 JumpServer v4.10.13 上 Web SFTP 报 “non-JSON response” 的问题；响应解码失败时错误包含 HTTP 状态与响应片段便于排查。
+
+### Changed
+
+- SFTP 上传改为同目录临时文件暂存，校验大小后再发布；`overwrite=true` 使用备份交换并在失败时恢复原文件，避免覆盖上传中断或取消造成原文件丢失。原生 SFTP 与 KoKo Web SFTP 同步生效。
+- 下载在本地落盘时保留远端权限位与修改时间；递归下载按最深优先应用目录权限与时间。
+- JumpServer API 错误响应会附带短错误详情；命中工单/审批/复核语义时返回 `APPROVAL_REQUIRED`。
+
 ## [0.2.0] - 2026-12-19
 
 ### Added

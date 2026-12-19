@@ -2,12 +2,14 @@ package remote
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -28,6 +30,7 @@ type nativeTerminal struct {
 	mu       sync.Mutex
 	writeMu  sync.Mutex
 	closed   bool
+	closedCh chan struct{}
 }
 
 // openNativeTerminal dials the gateway and requests an interactive PTY shell.
@@ -68,7 +71,7 @@ func (f *Factory) openNativeTerminal(ctx context.Context, target model.Target, c
 		return nil, fmt.Errorf("request native PTY: %w", err)
 	}
 	output, sink := io.Pipe()
-	terminal := &nativeTerminal{endpoint: endpoint, session: session, stdin: stdin, output: output, sink: sink}
+	terminal := &nativeTerminal{endpoint: endpoint, session: session, stdin: stdin, output: output, sink: sink, closedCh: make(chan struct{})}
 	var pumps sync.WaitGroup
 	for _, source := range [2]io.Reader{stdout, stderr} {
 		pumps.Go(func() { _, _ = io.Copy(sink, source) })
@@ -78,7 +81,40 @@ func (f *Factory) openNativeTerminal(ctx context.Context, target model.Target, c
 		_ = terminal.Close()
 		return nil, fmt.Errorf("start native shell: %w", err)
 	}
+	go terminal.keepAliveLoop(f.keepAliveInterval, f.keepAliveTimeout)
 	return terminal, nil
+}
+
+// keepAliveLoop probes the JumpServer gateway with the OpenSSH keepalive
+// global request. A dead TCP connection otherwise leaves the PTY silent until
+// the next command is written; closing the client surfaces it as EOF promptly.
+func (t *nativeTerminal) keepAliveLoop(interval, timeout time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-t.closedCh:
+			return
+		case <-ticker.C:
+		}
+		replied := make(chan error, 1)
+		go func() {
+			_, _, err := t.endpoint.client.SendRequest("keepalive@openssh.com", true, nil)
+			replied <- err
+		}()
+		select {
+		case <-t.closedCh:
+			return
+		case err := <-replied:
+			if err != nil {
+				_ = t.endpoint.client.Close()
+				return
+			}
+		case <-time.After(timeout):
+			_ = t.endpoint.client.Close()
+			return
+		}
+	}
 }
 
 // Read drains both SSH output streams concurrently; producer writes apply
@@ -140,6 +176,7 @@ func (t *nativeTerminal) Close() error {
 		t.mu.Lock()
 		t.closed = true
 		t.mu.Unlock()
+		close(t.closedCh)
 		_ = t.output.Close()
 		_ = t.sink.Close()
 		_ = t.stdin.Close()
@@ -189,36 +226,55 @@ func symlinkNotAllowed(path string) error {
 	return model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", path)
 }
 
-// symlinkAt detects a symlink with ReadLink as well as Lstat. Some SFTP
-// servers (including JumpServer's gateway) report target metadata for Lstat
-// and directory listings, but still return the link target from ReadLink.
-func (n *nativeFiles) symlinkAt(path string) (bool, error) {
-	_, err := n.client.ReadLink(path)
+// symlinkTarget detects a symlink with ReadLink and returns its target. Some
+// SFTP servers (including JumpServer's gateway) report target metadata for
+// Lstat and directory listings, but still return the link target from
+// ReadLink.
+func (n *nativeFiles) symlinkTarget(path string) (string, bool, error) {
+	target, err := n.client.ReadLink(path)
 	if err == nil {
-		return true, nil
+		return target, true, nil
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return "", false, nil
 	}
 	var status *sftp.StatusError
 	if errors.As(err, &status) {
 		switch status.FxCode() {
 		case sftp.ErrSSHFxBadMessage, sftp.ErrSSHFxFailure, sftp.ErrSSHFxNoSuchFile, sftp.ErrSSHFxOpUnsupported:
-			return false, nil
+			return "", false, nil
 		default:
-			return false, convertSFTPError("readlink", path, err)
+			return "", false, convertSFTPError("readlink", path, err)
 		}
 	}
 	// A ReadLink failure on a non-link is expected on some servers; transport
 	// failures without a status code are handled by the operation that follows.
-	return false, nil
+	return "", false, nil
+}
+
+func (n *nativeFiles) symlinkAt(path string) (bool, error) {
+	_, ok, err := n.symlinkTarget(path)
+	return ok, err
+}
+
+func (n *nativeFiles) pathLinkTarget(path string, info os.FileInfo) (bool, string, error) {
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, ok, err := n.symlinkTarget(path)
+		if err != nil {
+			return true, "", err
+		}
+		if ok {
+			return true, target, nil
+		}
+		return true, "", nil
+	}
+	target, ok, err := n.symlinkTarget(path)
+	return ok, target, err
 }
 
 func (n *nativeFiles) pathIsSymlink(path string, info os.FileInfo) (bool, error) {
-	if info.Mode()&os.ModeSymlink != 0 {
-		return true, nil
-	}
-	return n.symlinkAt(path)
+	symlink, _, err := n.pathLinkTarget(path, info)
+	return symlink, err
 }
 
 func symlinkFileInfo(entry model.FileInfo) model.FileInfo {
@@ -289,12 +345,13 @@ func (n *nativeFiles) List(ctx context.Context, raw string) ([]model.FileInfo, e
 			}
 		}
 		file := fileInfoFromEntry(entry.Name(), fullPath, info)
-		symlink, linkErr := n.pathIsSymlink(fullPath, info)
+		symlink, target, linkErr := n.pathLinkTarget(fullPath, info)
 		if linkErr != nil {
 			return nil, linkErr
 		}
 		if symlink {
 			file = symlinkFileInfo(file)
+			file.LinkTarget = target
 		}
 		files = append(files, file)
 	}
@@ -321,12 +378,13 @@ func (n *nativeFiles) Stat(ctx context.Context, raw string) (model.FileInfo, err
 	}
 	file := fileInfoFromEntry(remoteBaseName(cleaned), cleaned, info)
 	if cleaned != "/" {
-		symlink, linkErr := n.pathIsSymlink(cleaned, info)
+		symlink, target, linkErr := n.pathLinkTarget(cleaned, info)
 		if linkErr != nil {
 			return model.FileInfo{}, linkErr
 		}
 		if symlink {
 			file = symlinkFileInfo(file)
+			file.LinkTarget = target
 		}
 	}
 	return file, nil
@@ -359,9 +417,15 @@ func (n *nativeFiles) Read(ctx context.Context, raw string) (io.ReadCloser, erro
 	return &cancellableReadCloser{ctx: ctx, file: file}, nil
 }
 
-// Write streams bytes into a remote file. overwrite=false never replaces an
-// existing path; overwrite=true truncates and rewrites the destination.
-// Symlinks in the path are rejected instead of followed.
+func stagingRemotePath(directory, suffix string) string {
+	return remoteJoin(directory, "jumpover-"+rand.Text()+"-"+suffix)
+}
+
+// Write streams bytes into a remote file through a temporary sibling so a
+// failed or cancelled upload cannot destroy an existing destination. With
+// overwrite=true the old file is moved aside and restored if the swap fails;
+// JumpServer's SFTP gateway does not expose posix-rename, so the standard
+// SFTP rename path is used for the swap.
 func (n *nativeFiles) Write(ctx context.Context, raw string, source io.Reader, size int64, overwrite bool) (model.FileInfo, error) {
 	cleaned, err := cleanRemotePath(raw)
 	if err != nil {
@@ -401,25 +465,74 @@ func (n *nativeFiles) Write(ctx context.Context, raw string, source io.Reader, s
 	case !errors.Is(statErr, os.ErrNotExist):
 		return model.FileInfo{}, convertSFTPError("stat", cleaned, statErr)
 	}
-	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	if !overwrite {
-		flags |= os.O_EXCL
-	}
-	file, err := n.client.OpenFile(cleaned, flags)
+	directory := remoteDirName(cleaned)
+	stage := stagingRemotePath(directory, "tmp")
+	file, err := n.client.OpenFile(stage, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
 		return model.FileInfo{}, convertSFTPError("open", cleaned, err)
 	}
-	defer file.Close()
 	written, copyErr := copyWithContext(ctx, file, source)
-	if copyErr != nil {
-		// A failed upload must not leave a half-written file masquerading as
-		// content, so the partial destination is removed.
-		_ = n.client.Remove(cleaned)
-		return model.FileInfo{}, fmt.Errorf("upload %s: %w", cleaned, copyErr)
+	closeErr := file.Close()
+	cleanupStage := func() { _ = n.client.Remove(stage) }
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		cleanupStage()
+		if errors.Is(err, sftp.ErrSSHFxConnectionLost) || errors.Is(err, sftp.ErrSSHFxNoConnection) {
+			return model.FileInfo{}, model.Errorf("SESSION_CLOSED", "the SFTP channel lost its connection during upload of %s", cleaned)
+		}
+		return model.FileInfo{}, fmt.Errorf("upload %s: %w", cleaned, err)
 	}
-	if written != size && size > 0 {
-		_ = n.client.Remove(cleaned)
+	if written != size {
+		cleanupStage()
 		return model.FileInfo{}, fmt.Errorf("upload %s: transferred %d of %d bytes", cleaned, written, size)
+	}
+	if err := ctx.Err(); err != nil {
+		cleanupStage()
+		return model.FileInfo{}, err
+	}
+	current, recheckErr := n.client.Lstat(cleaned)
+	if recheckErr != nil && !errors.Is(recheckErr, os.ErrNotExist) {
+		cleanupStage()
+		return model.FileInfo{}, convertSFTPError("stat", cleaned, recheckErr)
+	}
+	if recheckErr == nil {
+		symlink, linkErr := n.pathIsSymlink(cleaned, current)
+		if linkErr != nil {
+			cleanupStage()
+			return model.FileInfo{}, linkErr
+		}
+		if symlink {
+			cleanupStage()
+			return model.FileInfo{}, symlinkNotAllowed(cleaned)
+		}
+		if current.IsDir() {
+			cleanupStage()
+			return model.FileInfo{}, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; choose a file path", cleaned)
+		}
+		if !overwrite {
+			cleanupStage()
+			return model.FileInfo{}, model.Errorf("ALREADY_EXISTS", "remote path %s exists; set overwrite=true to replace it", cleaned)
+		}
+	}
+	if recheckErr == nil {
+		backup := stagingRemotePath(directory, "bak")
+		if err := n.client.Rename(cleaned, backup); err != nil {
+			cleanupStage()
+			return model.FileInfo{}, convertSFTPError("rename", cleaned, err)
+		}
+		if err := n.client.Rename(stage, cleaned); err != nil {
+			restoreErr := n.client.Rename(backup, cleaned)
+			cleanupStage()
+			if restoreErr != nil {
+				return model.FileInfo{}, model.Errorf("NATIVE_UNAVAILABLE", "upload %s failed and original file could not be restored from %s: %v", cleaned, backup, restoreErr)
+			}
+			return model.FileInfo{}, convertSFTPError("rename", cleaned, err)
+		}
+		if err := n.client.Remove(backup); err != nil {
+			return model.FileInfo{}, model.Errorf("NATIVE_UNAVAILABLE", "upload %s succeeded but backup %s could not be removed: %v", cleaned, backup, err)
+		}
+	} else if err := n.client.Rename(stage, cleaned); err != nil {
+		cleanupStage()
+		return model.FileInfo{}, convertSFTPError("rename", cleaned, err)
 	}
 	info, err = n.client.Lstat(cleaned)
 	if err != nil {
@@ -701,9 +814,12 @@ func convertSFTPError(op, path string, err error) error {
 			return model.Errorf("NOT_FOUND", "remote path %s does not exist", path)
 		case sftp.ErrSSHFxBadMessage:
 			return model.Errorf("INVALID_ARGUMENT", "remote %s of %s failed: bad message", op, path)
-		case sftp.ErrSSHFxNoConnection:
+		case sftp.ErrSSHFxNoConnection, sftp.ErrSSHFxConnectionLost:
 			return model.Errorf("SESSION_CLOSED", "the SFTP channel lost its connection during %s", op)
 		}
+	}
+	if errors.Is(err, sftp.ErrSSHFxConnectionLost) {
+		return model.Errorf("SESSION_CLOSED", "the SFTP channel lost its connection during %s", op)
 	}
 	if errors.Is(err, sftp.ErrSSHFxOpUnsupported) {
 		return model.Errorf("NATIVE_UNAVAILABLE", "remote server rejected %s of %s", op, path)
@@ -714,13 +830,14 @@ func convertSFTPError(op, path string, err error) error {
 // fileInfoFromEntry converts an os.FileInfo to the wire representation.
 func fileInfoFromEntry(name, fullPath string, info os.FileInfo) model.FileInfo {
 	entry := model.FileInfo{
-		Name:       name,
-		Path:       fullPath,
-		Size:       info.Size(),
-		Mode:       info.Mode().String(),
-		Directory:  info.IsDir(),
-		Symlink:    info.Mode()&os.ModeSymlink != 0,
-		ModifiedAt: info.ModTime().UTC(),
+		Name:        name,
+		Path:        fullPath,
+		Size:        info.Size(),
+		Mode:        info.Mode().String(),
+		Permissions: fmt.Sprintf("%04o", info.Mode().Perm()),
+		Directory:   info.IsDir(),
+		Symlink:     info.Mode()&os.ModeSymlink != 0,
+		ModifiedAt:  info.ModTime().UTC(),
 	}
 	return entry
 }

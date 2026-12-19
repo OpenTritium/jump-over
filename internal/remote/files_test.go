@@ -171,7 +171,7 @@ func TestNativeFilesRejectsSymlinkTraversal(t *testing.T) {
 	for _, entry := range entries {
 		if entry.Name == "link.txt" {
 			found = true
-			if !entry.Symlink || entry.Directory || !strings.Contains(strings.ToLower(entry.Mode), "l") {
+			if !entry.Symlink || entry.Directory || !strings.Contains(strings.ToLower(entry.Mode), "l") || entry.LinkTarget != "target.txt" {
 				t.Fatalf("symlink listing lost link metadata: %+v", entry)
 			}
 		}
@@ -180,7 +180,7 @@ func TestNativeFilesRejectsSymlinkTraversal(t *testing.T) {
 		t.Fatal("symlink missing from listing")
 	}
 	info, err := files.Stat(ctx, link)
-	if err != nil || !info.Symlink || info.Directory {
+	if err != nil || !info.Symlink || info.Directory || info.LinkTarget != "target.txt" {
 		t.Fatalf("symlink stat = %+v, err=%v", info, err)
 	}
 
@@ -218,6 +218,77 @@ func TestNativeFilesRejectsSymlinkTraversal(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(root, "missing.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("write through broken symlink created target: %v", err)
 	}
+}
+
+func TestNativeFilesAtomicOverwriteKeepsOriginalUntilPublish(t *testing.T) {
+	files := openStubSFTPFiles(t)
+	ctx := t.Context()
+	root := t.TempDir()
+	target := filepath.Join(root, "target.txt")
+	if err := os.WriteFile(target, []byte("original"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// A short body with a larger advertised size fails after the temp file is
+	// written; the existing destination must remain untouched.
+	_, err := files.Write(ctx, target, strings.NewReader("partial"), 100, true)
+	if err == nil {
+		t.Fatal("short upload unexpectedly succeeded")
+	}
+	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != "original" {
+		t.Fatalf("failed overwrite damaged original: %q err=%v", data, readErr)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "target.txt" {
+		t.Fatalf("failed overwrite left staging files: %+v", entries)
+	}
+
+	_, err = files.Write(ctx, target, strings.NewReader("replacement"), int64(len("replacement")), true)
+	if err != nil {
+		t.Fatalf("overwrite upload: %v", err)
+	}
+	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != "replacement" {
+		t.Fatalf("overwritten content = %q err=%v", data, readErr)
+	}
+	entries, err = os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "target.txt" {
+		t.Fatalf("successful overwrite left temp/backup files: %+v", entries)
+	}
+
+	_, err = files.Write(ctx, target, strings.NewReader("nope"), int64(len("nope")), false)
+	requireErrorCode(t, err, "ALREADY_EXISTS", "overwrite=true")
+	if data, readErr := os.ReadFile(target); readErr != nil || string(data) != "replacement" {
+		t.Fatalf("no-overwrite upload changed target: %q err=%v", data, readErr)
+	}
+}
+
+func TestNativeFilesNewUploadAndPermissions(t *testing.T) {
+	files := openStubSFTPFiles(t)
+	ctx := t.Context()
+	root := t.TempDir()
+	target := filepath.Join(root, "new.txt")
+	info, err := files.Write(ctx, target, strings.NewReader("new"), int64(len("new")), false)
+	if err != nil {
+		t.Fatalf("new upload: %v", err)
+	}
+	if info.Name != "new.txt" || info.Size != 3 || info.Permissions == "" {
+		t.Fatalf("new upload metadata = %+v", info)
+	}
+	data, err := os.ReadFile(target)
+	if err != nil || string(data) != "new" {
+		t.Fatalf("new upload content = %q err=%v", data, err)
+	}
+}
+
+func TestConvertSFTPConnectionLossIsStructured(t *testing.T) {
+	err := convertSFTPError("stat", "/x", sftp.ErrSSHFxConnectionLost)
+	requireErrorCode(t, err, "SESSION_CLOSED")
 }
 
 func TestNativeFilesDirectoryAndRenameSemantics(t *testing.T) {
