@@ -13,6 +13,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -140,8 +141,20 @@ func (p *profile) replaceCookies(cookies []*http.Cookie) error {
 	jar.SetCookies(p.base, cookies)
 	p.client.CloseIdleConnections()
 	p.client.Jar = jar
-	p.data.Cookies = cookies
+	p.data.Cookies = slices.Clone(cookies)
+	p.pruneCookies(time.Now())
 	return nil
+}
+
+func (p *profile) pruneCookies(now time.Time) {
+	kept := p.data.Cookies[:0]
+	for _, cookie := range p.data.Cookies {
+		if cookie == nil || cookie.MaxAge < 0 || (!cookie.Expires.IsZero() && !cookie.Expires.After(now)) {
+			continue
+		}
+		kept = append(kept, cookie)
+	}
+	p.data.Cookies = kept
 }
 
 func (m *Manager) get(name string) (*profile, error) {
@@ -487,6 +500,7 @@ func (m *Manager) request(ctx context.Context, p *profile, method, path string, 
 			p.data.Cookies = append(p.data.Cookies, cookie)
 		}
 	}
+	p.pruneCookies(time.Now())
 	body, err := io.ReadAll(io.LimitReader(response.Body, 16<<20))
 	if err != nil {
 		return metadata, nil, model.Errorf("NETWORK_ERROR", "cannot read the server response")

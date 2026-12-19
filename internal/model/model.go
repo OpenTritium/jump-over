@@ -16,6 +16,38 @@ const Version = "0.2.0"
 // MaxWaitMS bounds bounded wait requests accepted by the daemon.
 const MaxWaitMS = 120000
 
+// PreviewPart is the head/tail size retained in an operation output preview.
+const PreviewPart = 8 << 10
+
+// PreviewOutput formats a bounded head/tail preview of operation output.
+func PreviewOutput(output string) (string, bool) {
+	if len(output) <= 2*PreviewPart {
+		return output, false
+	}
+	preview := output[:PreviewPart] + "\n[preview truncated]\n" + output[len(output)-PreviewPart:]
+	return strings.ToValidUTF8(preview, "�"), true
+}
+
+const (
+	TransportAuto   = "auto"
+	TransportNative = "native"
+	TransportWeb    = "web"
+)
+
+// NormalizeTransport validates and canonicalizes a transport name.
+func NormalizeTransport(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", TransportAuto:
+		return TransportAuto, nil
+	case TransportNative:
+		return TransportNative, nil
+	case TransportWeb:
+		return TransportWeb, nil
+	default:
+		return "", Errorf("INVALID_ARGUMENT", "transport must be auto, native, or web")
+	}
+}
+
 type Error struct {
 	Code      string `json:"code"`
 	Message   string `json:"message"`
@@ -66,7 +98,6 @@ type Asset struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
 	Address string `json:"address"`
-	OrgID   string `json:"org_id,omitempty"`
 }
 
 type Account struct {
@@ -115,6 +146,20 @@ type Session struct {
 	ClosedAt          *time.Time    `json:"closed_at,omitempty"`
 	CloseReason       string        `json:"close_reason,omitempty"`
 	Notice            string        `json:"notice,omitempty"`
+}
+
+// FilterSessions returns sessions matching state, or all sessions when state is empty.
+func FilterSessions(sessions []Session, state string) []Session {
+	if state == "" {
+		return sessions
+	}
+	filtered := make([]Session, 0, len(sessions))
+	for _, session := range sessions {
+		if session.State == state {
+			filtered = append(filtered, session)
+		}
+	}
+	return filtered
 }
 
 type RunRequest struct {
@@ -245,17 +290,14 @@ type FileResult struct {
 
 // Connection credentials stay inside the process that owns the session.
 type Connection struct {
-	BaseURL    string
-	Host       string
-	Port       int
-	Username   string
-	Password   string `json:"-"`
-	TokenID    string
-	TokenValue string         `json:"-"`
-	Cookies    []*http.Cookie `json:"-"`
-	Method     string
-	Profile    string
-	Target     Target
+	BaseURL  string
+	Host     string
+	Port     int
+	Username string
+	Password string         `json:"-"`
+	TokenID  string         `json:"-"`
+	Cookies  []*http.Cookie `json:"-"`
+	Profile  string
 }
 
 type Gateway interface {

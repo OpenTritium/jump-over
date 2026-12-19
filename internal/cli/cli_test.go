@@ -146,23 +146,12 @@ func TestNormalWatchEnd(t *testing.T) {
 func TestAuthStatusTextMasksNothingSecret(t *testing.T) {
 	s := &model.AuthStatus{Profile: "default", State: "needs_input", NeedsInput: "captcha", CaptchaPath: "/tmp/x.png"}
 	out := authStatusText(s)
-	if !contains(out, "captcha:     /tmp/x.png") {
+	if !strings.Contains(out, "captcha:     /tmp/x.png") {
 		t.Fatalf("captcha path missing from human output: %q", out)
 	}
-	if contains(out, "password") || contains(out, "cookie") {
+	if strings.Contains(out, "password") || strings.Contains(out, "cookie") {
 		t.Fatalf("human output must not mention secret material: %q", out)
 	}
-}
-
-func contains(s, sub string) bool {
-	return len(s) >= len(sub) && func() bool {
-		for i := 0; i+len(sub) <= len(s); i++ {
-			if s[i:i+len(sub)] == sub {
-				return true
-			}
-		}
-		return false
-	}()
 }
 
 // kongParse parses args into the typed root, the same way parseArgs does.

@@ -28,7 +28,7 @@ func (c *waitCmd) Run(env *cmdEnv) error {
 	if err := env.emit(op); err != nil {
 		return err
 	}
-	return operationExit(env, op)
+	return operationExit(op)
 }
 
 // ---------------- watch ----------------

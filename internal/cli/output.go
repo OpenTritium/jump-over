@@ -18,9 +18,9 @@ func classify(err error) (int, error) {
 	}
 	if merr, ok := errors.AsType[*model.Error](err); ok {
 		switch merr.Code {
-		case "AUTH_REQUIRED", "MFA_REQUIRED", "CAPTCHA_REQUIRED", "AUTH_FAILED":
+		case "AUTH_REQUIRED", "MFA_REQUIRED":
 			return exitAuth, err
-		case "SESSION_CLOSED", "CONTEXT_RESET":
+		case "SESSION_CLOSED":
 			return exitContextReset, err
 		default:
 			return exitFailure, err
@@ -58,12 +58,6 @@ func (c *cmdEnv) emitHuman(v any) error {
 	switch t := v.(type) {
 	case nil:
 		return nil
-	case string:
-		fmt.Fprintln(c.stdout, t)
-		return nil
-	case *model.AuthStatus:
-		fmt.Fprint(c.stdout, authStatusText(t))
-		return nil
 	case model.AuthStatus:
 		fmt.Fprint(c.stdout, authStatusText(&t))
 		return nil
@@ -77,17 +71,17 @@ func (c *cmdEnv) emitHuman(v any) error {
 		})
 	case model.Session:
 		return c.emitHuman([]model.Session{t})
+	case model.FileInfo:
+		return c.emitHuman([]model.FileInfo{t})
+	case *model.FileInfo:
+		if t == nil {
+			return nil
+		}
+		return c.emitHuman(*t)
 	case []model.FileInfo:
 		return emitTable(c.stdout, []string{"PATH", "SIZE", "MODE"}, len(t), func(i int) []string {
 			return []string{t[i].Path, fmt.Sprint(t[i].Size), t[i].Mode}
 		})
-	case []model.Event:
-		for _, ev := range t {
-			if err := c.emitLine(ev); err != nil {
-				return err
-			}
-		}
-		return nil
 	case model.FileResult:
 		fmt.Fprintf(c.stdout, "account:   %s\ntransport: %s\n", t.Account, t.Transport)
 		if t.Root != "" {

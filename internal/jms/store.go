@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"time"
 )
 
 type profileData struct {
@@ -23,6 +25,7 @@ type profileData struct {
 var profileName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 
 func (m *Manager) save(p *profile) error {
+	p.pruneCookies(time.Now())
 	data, err := json.MarshalIndent(p.data, "", "  ")
 	if err != nil {
 		return err
@@ -57,7 +60,13 @@ func (m *Manager) load() error {
 	for _, path := range paths {
 		p, err := m.readProfile(path)
 		if err != nil {
-			return err
+			corrupt := path + ".corrupt"
+			if renameErr := os.Rename(path, corrupt); renameErr != nil {
+				slog.Error("quarantine invalid authentication profile", "path", path, "error", renameErr)
+				continue
+			}
+			slog.Warn("quarantined invalid authentication profile", "path", path, "quarantined", corrupt, "error", err)
+			continue
 		}
 		m.profiles[p.data.Name] = p
 	}

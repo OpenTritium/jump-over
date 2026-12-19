@@ -25,12 +25,12 @@ func TestRetentionHasIndependentReplayAndGap(t *testing.T) {
 		}
 	})
 	session := model.Session{ID: "s1", State: "open"}
-	if err := database.Commit(&session, nil, nil, ""); err != nil {
+	if err := database.Commit(Commit{Session: &session}); err != nil {
 		t.Fatal(err)
 	}
 	for index := range 7 {
 		event := model.Event{SessionID: "s1", Type: "operation.output", Text: time.Unix(int64(index), 0).String()}
-		if err := database.Commit(nil, nil, &event, ""); err != nil {
+		if err := database.Commit(Commit{Event: &event}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -73,7 +73,7 @@ func TestRequestIdentityRejectsChangedPayload(t *testing.T) {
 	}()
 	session := model.Session{ID: "s1", State: "busy"}
 	operation := model.Operation{ID: "o1", SessionID: "s1", State: "running", RequestID: "r1"}
-	if err := database.Commit(&session, &operation, nil, "original"); err != nil {
+	if err := database.Commit(Commit{Session: &session, Operation: &operation, RequestHash: "original"}); err != nil {
 		t.Fatal(err)
 	}
 	previous, err := database.Request("s1", "r1", "original")
@@ -106,7 +106,7 @@ func TestRestartInvalidatesShellAndUnknownWork(t *testing.T) {
 	}()
 	session := model.Session{ID: "s1", State: "busy", ActiveOperationID: "o1", Context: &model.ShellContext{CWD: "/srv/work", User: "root", UID: "0"}}
 	operation := model.Operation{ID: "o1", SessionID: "s1", State: "running"}
-	if err := database.Commit(&session, &operation, nil, ""); err != nil {
+	if err := database.Commit(Commit{Session: &session, Operation: &operation}); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.Recover(); err != nil {

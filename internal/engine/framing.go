@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/OpenTritium/jump-over/internal/model"
 )
 
 var framePrefix = []byte("\x1eJOV1:")
@@ -122,7 +124,7 @@ func parseCompletion(payload []byte) (int, string, string, string, bool) {
 	return exit, string(parts[1]), string(parts[2]), string(parts[3]), true
 }
 
-const previewPart = 8 << 10
+const previewPart = model.PreviewPart
 
 type outputPreview struct {
 	head, tail []byte

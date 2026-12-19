@@ -19,12 +19,6 @@ type authCmd struct {
 	Logout logoutCmd     `cmd:"" name:"logout" help:"Clear the saved session of a profile."`
 }
 
-// authHelp prints the auth subcommand overview when invoked as `jump auth`.
-func authHelp(env *cmdEnv) error {
-	env.printf("usage: jump auth <status|logout> — login lives at top level: `jump login`")
-	return nil
-}
-
 type loginCmd struct {
 	Profile         string   `default:"default" help:"Auth profile name."`
 	BaseURL         string   `help:"JumpServer base URL (required for a new profile)."`
@@ -47,6 +41,8 @@ type authStatusCmd struct {
 type logoutCmd struct {
 	Profile string `default:"default" help:"Auth profile name."`
 }
+
+func (*loginCmd) supportsLocalAuth() {}
 
 func (c *loginCmd) Run(env *cmdEnv) error {
 	req := model.LoginRequest{
@@ -185,6 +181,8 @@ func applyChallenge(req *model.LoginRequest, status *model.AuthStatus, answer st
 	}
 }
 
+func (*authStatusCmd) supportsLocalAuth() {}
+
 func (c *authStatusCmd) Run(env *cmdEnv) error {
 	status, err := env.AuthStatus(env.ctx, c.Profile)
 	if err != nil {
@@ -192,6 +190,8 @@ func (c *authStatusCmd) Run(env *cmdEnv) error {
 	}
 	return env.emit(status)
 }
+
+func (*logoutCmd) supportsLocalAuth() {}
 
 func (c *logoutCmd) Run(env *cmdEnv) error {
 	if err := env.Logout(env.ctx, c.Profile); err != nil {

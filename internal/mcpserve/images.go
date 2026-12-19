@@ -124,42 +124,12 @@ func (s *serverAdapter) extractOperation(ctx context.Context, op *model.Operatio
 		!strings.Contains(op.Output, stringEnd) && !strings.Contains(op.Output, "\a")) {
 		return
 	}
-	var output strings.Builder
-	var missing, tooLarge bool
-	err := s.sessions.EventPages(ctx, op.SessionID, func(page model.EventPage) bool {
-		if page.Gap {
-			missing = true
-		}
-		for _, ev := range page.Events {
-			if ev.OperationID != op.ID {
-				continue
-			}
-			if ev.Type == "operation.started" {
-				missing = false
-			}
-			if ev.OperationTerminal() {
-				return false
-			}
-			if ev.Type == "operation.output" {
-				if output.Len()+len(ev.Text) > maxFrameBytes {
-					tooLarge = true
-					return false
-				}
-				output.WriteString(ev.Text)
-			}
-		}
-		return true
-	})
-	if err != nil || tooLarge || missing {
+	full, complete, err := s.sessions.ReplayOutput(ctx, op.SessionID, op.ID, maxFrameBytes)
+	if err != nil || !complete {
 		return // Preserve the original preview when the retained history is incomplete.
 	}
-	full := output.String()
 	if images.extract(&full) {
-		if len(full) <= 16<<10 {
-			op.Output, op.OutputTruncated = full, false
-		} else {
-			op.Output = strings.ToValidUTF8(full[:8<<10]+"\n[preview truncated]\n"+full[len(full)-(8<<10):], "�")
-		}
+		op.Output, op.OutputTruncated = model.PreviewOutput(full)
 	}
 }
 

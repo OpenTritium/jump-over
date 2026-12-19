@@ -56,7 +56,7 @@ type runIn struct {
 	sessionRef
 	Command       string `json:"command" jsonschema:"Exact shell command; quoting is preserved verbatim."`
 	RequestID     string `json:"request_id,omitempty" jsonschema:"Stable id so retries are idempotent."`
-	WaitMS        int64  `json:"wait_ms,omitempty" jsonschema:"Bounded wait in ms; default 15000. Expiry returns a running handle, it does not stop execution."`
+	WaitMS        *int64 `json:"wait_ms,omitempty" jsonschema:"Bounded wait in ms; default 15000, 0 returns immediately. Expiry returns a running handle, it does not stop execution."`
 	ConfirmReview bool   `json:"confirm_review,omitempty" jsonschema:"Submit a command blocked by JumpServer command review to reviewers. Without it the command is cancelled with COMMAND_REVIEW_REQUIRED."`
 }
 
@@ -87,7 +87,7 @@ type readIn struct {
 type waitIn struct {
 	sessionRef
 	OperationID string `json:"operation_id" jsonschema:"Operation id to wait for."`
-	TimeoutMS   int64  `json:"timeout_ms,omitempty" jsonschema:"Bounded wait in ms; default 30000. Expiry returns a running handle."`
+	TimeoutMS   *int64 `json:"timeout_ms,omitempty" jsonschema:"Bounded wait in ms; default 30000, 0 returns immediately. Expiry returns a running handle."`
 }
 
 type cancelIn struct {
@@ -104,7 +104,7 @@ type filesIn struct {
 	Overwrite   bool   `json:"overwrite,omitempty" jsonschema:"Explicitly allow replacing an existing file for put/get, or mv where the transport supports atomic replacement (never implicit)."`
 	Recursive   bool   `json:"recursive,omitempty" jsonschema:"ls: include descendant entries without following symlinks. get/put: copy a directory tree by mirroring contents. rm: required to delete any directory, including an empty one, and its contents."`
 	Confirm     bool   `json:"confirm,omitempty" jsonschema:"Required true for rm."`
-	WaitMS      int64  `json:"wait_ms,omitempty" jsonschema:"Bounded wait for transfers in ms; default 5000."`
+	WaitMS      *int64 `json:"wait_ms,omitempty" jsonschema:"Bounded wait for transfers in ms; default 5000, 0 returns immediately."`
 }
 
 type filesOut struct {
@@ -149,11 +149,7 @@ func (s *serverAdapter) register(server *mcp.Server) {
 		Name:        toolAuthStatus,
 		Description: "Show authentication status of a profile. When it reports needs_input or invalid auth, tell the local user to run `jump login` in a terminal.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in authStatusIn) (*mcp.CallToolResult, authStatusOut, error) {
-		profile := in.Profile
-		if profile == "" {
-			profile = "default"
-		}
-		st, err := s.gateway.Status(ctx, profile)
+		st, err := s.gateway.Status(ctx, in.Profile)
 		if err != nil {
 			return nil, authStatusOut{}, toolError(err)
 		}
@@ -164,11 +160,7 @@ func (s *serverAdapter) register(server *mcp.Server) {
 		Name:        toolAssets,
 		Description: "List JumpServer assets the authenticated profile may reach.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in assetsIn) (*mcp.CallToolResult, assetsOut, error) {
-		profile := in.Profile
-		if profile == "" {
-			profile = "default"
-		}
-		assets, err := s.gateway.Assets(ctx, profile, in.Search)
+		assets, err := s.gateway.Assets(ctx, in.Profile, in.Search)
 		if err != nil {
 			return nil, assetsOut{}, toolError(err)
 		}
@@ -185,8 +177,6 @@ func (s *serverAdapter) register(server *mcp.Server) {
 			Account:           in.Account,
 			Transport:         in.Transport,
 			PreviousSessionID: in.PreviousID,
-			Columns:           120,
-			Rows:              32,
 		}
 		if body.Asset == "" {
 			return nil, openOut{}, fmt.Errorf("invalid arguments: asset is required")
@@ -206,16 +196,7 @@ func (s *serverAdapter) register(server *mcp.Server) {
 		if err != nil {
 			return nil, sessionsOut{}, toolError(err)
 		}
-		if in.State != "" {
-			filtered := make([]model.Session, 0, len(sessions))
-			for _, s := range sessions {
-				if s.State == in.State {
-					filtered = append(filtered, s)
-				}
-			}
-			sessions = filtered
-		}
-		return text(sessionsOut{Sessions: sessions})
+		return text(sessionsOut{Sessions: model.FilterSessions(sessions, in.State)})
 	})
 
 	addSessionTool(server, s.sessions, &mcp.Tool{
@@ -247,7 +228,7 @@ func (s *serverAdapter) register(server *mcp.Server) {
 		if in.Command == "" {
 			return nil, operationOut{}, fmt.Errorf("invalid arguments: command is required")
 		}
-		body := model.RunRequest{Command: in.Command, RequestID: in.RequestID, WaitMS: orDefaultInt64(in.WaitMS, 15000), ConfirmReview: in.ConfirmReview}
+		body := model.RunRequest{Command: in.Command, RequestID: in.RequestID, WaitMS: int64OrDefault(in.WaitMS, 15000), ConfirmReview: in.ConfirmReview}
 		op, err := s.sessions.Run(ctx, id, body)
 		if err != nil {
 			return nil, operationOut{}, toolError(err)
@@ -292,7 +273,7 @@ func (s *serverAdapter) register(server *mcp.Server) {
 		if in.OperationID == "" {
 			return nil, operationOut{}, model.Errorf("INVALID_ARGUMENT", "operation_id is required")
 		}
-		return s.waitOperation(ctx, id, in.OperationID, orDefaultInt64(in.TimeoutMS, 30000))
+		return s.waitOperation(ctx, id, in.OperationID, int64OrDefault(in.TimeoutMS, 30000))
 	})
 
 	addSessionTool(server, s.sessions, &mcp.Tool{
@@ -310,17 +291,6 @@ func (s *serverAdapter) register(server *mcp.Server) {
 		Name:        toolFiles,
 		Description: "File operations on the asset via SFTP: ls, stat, get, put, mkdir, mv, rm. get/put transfer between the asset and the machine running JumpOver (local_path must be absolute there). ls with recursive=true lists descendants; directory get/put and deleting any directory require recursive=true; rm requires confirm=true; replacing an existing file requires overwrite=true and uses a staged swap so the original survives failures. Symbolic links are rejected rather than followed.",
 	}, func(ctx context.Context, id string, in filesIn) (*mcp.CallToolResult, filesOut, error) {
-		switch in.Action {
-		case "ls", "stat", "get", "put", "mkdir", "mv", "rm":
-		default:
-			return nil, filesOut{}, fmt.Errorf("invalid arguments: action must be one of ls,stat,get,put,mkdir,mv,rm")
-		}
-		if in.Action == "rm" && !in.Confirm {
-			return nil, filesOut{}, fmt.Errorf("invalid arguments: rm requires confirm=true")
-		}
-		if (in.Action == "get" || in.Action == "put") && in.LocalPath == "" {
-			return nil, filesOut{}, fmt.Errorf("invalid arguments: %s requires local_path (absolute, on the JumpOver machine)", in.Action)
-		}
 		body := model.FileRequest{
 			Action:      in.Action,
 			Path:        in.Path,
@@ -329,7 +299,7 @@ func (s *serverAdapter) register(server *mcp.Server) {
 			Overwrite:   in.Overwrite,
 			Recursive:   in.Recursive,
 			Confirm:     in.Confirm,
-			WaitMS:      orDefaultInt64(in.WaitMS, 5000),
+			WaitMS:      int64OrDefault(in.WaitMS, 5000),
 		}
 		res, err := s.sessions.Files(ctx, id, body)
 		if err != nil {
@@ -459,9 +429,9 @@ func (s *serverAdapter) watch(ctx context.Context, id string, in watchIn) (*mcp.
 // errWatchDone stops the stream from inside the callback.
 var errWatchDone = fmt.Errorf("watch: stop condition reached")
 
-func orDefaultInt64(v, d int64) int64 {
-	if v == 0 {
+func int64OrDefault(v *int64, d int64) int64 {
+	if v == nil {
 		return d
 	}
-	return v
+	return *v
 }

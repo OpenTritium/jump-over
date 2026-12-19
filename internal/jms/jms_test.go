@@ -236,6 +236,33 @@ func fixtureLogin(t *testing.T, m *Manager, f *loginFixture, remember bool) mode
 	return status
 }
 
+func TestCorruptProfileIsQuarantined(t *testing.T) {
+	cfg, err := config.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(cfg.Dir, "auth-broken.json")
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := newManager(cfg, &memorySecrets{values: map[string]string{}})
+	if err != nil {
+		t.Fatalf("corrupt profile bricked auth manager: %v", err)
+	}
+	if len(manager.profiles) != 0 {
+		t.Fatalf("corrupt profile was loaded: %+v", manager.profiles)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("corrupt profile remained active: %v", err)
+	}
+	if _, err := os.Stat(path + ".corrupt"); err != nil {
+		t.Fatalf("corrupt profile was not quarantined: %v", err)
+	}
+}
+
 func TestPasswordLoginAndServerSideExpiryRecovery(t *testing.T) {
 	fixture := newLoginFixture(t, false)
 	manager, _ := authManager(t, fixture)

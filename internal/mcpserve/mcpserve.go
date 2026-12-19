@@ -31,6 +31,7 @@ type sessionEngine interface {
 	Files(context.Context, string, model.FileRequest) (model.FileResult, error)
 	Watch(context.Context, string, uint64, func(model.Event) error) error
 	EventPages(context.Context, string, func(model.EventPage) bool) error
+	ReplayOutput(context.Context, string, string, int) (string, bool, error)
 }
 
 type serverAdapter struct {

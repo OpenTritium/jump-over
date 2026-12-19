@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"github.com/OpenTritium/jump-over/internal/model"
+	"github.com/OpenTritium/jump-over/internal/store"
 )
 
 func (e *Engine) Files(ctx context.Context, sessionID string, request model.FileRequest) (model.FileResult, error) {
@@ -128,13 +128,8 @@ func isFileChannelLost(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	if known, ok := errors.AsType[*model.Error](err); ok {
-		return known.Code == "SESSION_CLOSED"
-	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
-		return true
-	}
-	return strings.Contains(strings.ToLower(err.Error()), "connection lost")
+	known, ok := errors.AsType[*model.Error](err)
+	return ok && known.Code == "SESSION_CLOSED"
 }
 
 const maxListDepth = 64
@@ -152,11 +147,14 @@ func listTree(ctx context.Context, files model.Files, dir string, depth int) ([]
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if err := validateRemoteEntryName(entry.Name); err != nil {
+			return nil, err
+		}
 		result = append(result, entry)
 		if entry.Directory && !entry.Symlink {
 			childPath := entry.Path
 			if childPath == "" {
-				childPath = joinRemote(path.Clean(dir), entry.Name)
+				childPath = path.Join(dir, entry.Name)
 			}
 			children, err := listTree(ctx, files, childPath, depth+1)
 			if err != nil {
@@ -200,7 +198,7 @@ func (e *Engine) transfer(managed *managedSession, request model.FileRequest) (m
 	transferContext, cancel := context.WithCancel(e.ctx)
 	running := &runningOperation{snapshot: operation, cancel: cancel}
 	event := model.Event{SessionID: operation.SessionID, OperationID: operation.ID, Type: "operation.started", Operation: &operation}
-	if err := e.commit(nil, &operation, &event, ""); err != nil {
+	if err := e.commit(store.Commit{Operation: &operation, Event: &event}); err != nil {
 		cancel()
 		return model.Operation{}, err
 	}
@@ -251,14 +249,7 @@ func (e *Engine) transfer(managed *managedSession, request model.FileRequest) (m
 		}
 		completed := running.snapshot
 		running.mu.Unlock()
-		running.closeDone()
-		event := model.Event{SessionID: completed.SessionID, OperationID: completed.ID, Type: "operation." + completed.State, Operation: &completed}
-		if err := e.commit(nil, &completed, &event, ""); err != nil {
-			slog.Error("persist transfer completion", "operation_id", completed.ID, "error", err)
-		}
-		e.mu.Lock()
-		delete(e.operations, completed.ID)
-		e.mu.Unlock()
+		_ = e.finishOperation(running, completed, nil, true)
 	})
 	return operation, nil
 }
@@ -361,7 +352,7 @@ func collectUploadTree(localRoot, remoteRoot string) ([]uploadEntry, int64, erro
 		}
 		remotePath := remoteRoot
 		if rel != "." {
-			remotePath = joinRemote(remoteRoot, filepath.ToSlash(rel))
+			remotePath = path.Join(remoteRoot, filepath.ToSlash(rel))
 		}
 		if entry.IsDir() {
 			entries = append(entries, uploadEntry{localPath: current, remotePath: remotePath, directory: true})
@@ -621,14 +612,14 @@ func collectRemoteTree(ctx context.Context, files model.Files, remoteDir, relDir
 			return tree, 0, err
 		}
 		name := child.Name
-		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
-			return tree, 0, model.Errorf("PROTOCOL_ERROR", "remote listing returned an unsafe entry name %q", name)
+		if err := validateRemoteEntryName(name); err != nil {
+			return tree, 0, err
 		}
 		rel := name
 		if relDir != "" {
 			rel = relDir + "/" + name
 		}
-		remote := joinRemote(remoteDir, name)
+		remote := path.Join(remoteDir, name)
 		if child.Symlink {
 			return tree, 0, model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", remote)
 		}
@@ -649,12 +640,11 @@ func collectRemoteTree(ctx context.Context, files model.Files, remoteDir, relDir
 	return tree, total, nil
 }
 
-// joinRemote appends a path fragment to a cleaned absolute remote directory.
-func joinRemote(dir, name string) string {
-	if dir == "/" {
-		return "/" + name
+func validateRemoteEntryName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+		return model.Errorf("PROTOCOL_ERROR", "remote listing returned an unsafe entry name %q", name)
 	}
-	return dir + "/" + name
+	return nil
 }
 
 func (e *Engine) progress(running *runningOperation, transferred int64) {
@@ -663,7 +653,7 @@ func (e *Engine) progress(running *runningOperation, transferred int64) {
 	operation := running.snapshot
 	running.mu.Unlock()
 	event := model.Event{SessionID: operation.SessionID, OperationID: operation.ID, Type: "operation.progress", Operation: &operation}
-	if err := e.commit(nil, &operation, &event, ""); err != nil {
+	if err := e.commit(store.Commit{Operation: &operation, Event: &event}); err != nil {
 		slog.Error("persist transfer progress", "operation_id", operation.ID, "error", err)
 	}
 }

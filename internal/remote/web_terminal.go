@@ -17,7 +17,6 @@ import (
 )
 
 const (
-	transportLabelWeb  = "web"
 	kokoSubprotocol    = "JMS-KOKO"
 	kokoHeartbeatEvery = 20 * time.Second
 	kokoDialTimeout    = 30 * time.Second
@@ -299,7 +298,7 @@ func (t *webTerminal) Write(p []byte) (int, error) {
 	if closed {
 		return 0, errors.New("web terminal closed")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), nativeWriteTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), terminalWriteTimeout)
 	defer cancel()
 	if err := t.connection.send(ctx, kokoFrame{ID: t.terminalID, Type: "TERMINAL_DATA", Data: string(p)}); err != nil {
 		return 0, fmt.Errorf("write KoKo terminal data: %w", err)
@@ -328,7 +327,7 @@ func (t *webTerminal) Resize(columns, rows int) error {
 }
 
 // Transport identifies the fallback channel.
-func (t *webTerminal) Transport() string { return transportLabelWeb }
+func (t *webTerminal) Transport() string { return model.TransportWeb }
 
 // Close terminates the websocket and expires the connection token.
 func (t *webTerminal) Close() error {

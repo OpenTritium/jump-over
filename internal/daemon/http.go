@@ -42,6 +42,9 @@ func (s *server) routes() http.Handler {
 	route(mux, "GET /v1/sessions", func(*http.Request) (any, error) {
 		return s.engine.Sessions()
 	})
+	route(mux, "GET /v1/sessions/live", func(*http.Request) (any, error) {
+		return s.engine.OnlyLiveSession()
+	})
 	routeJSON(mux, "POST /v1/sessions", func(r *http.Request, request model.OpenRequest) (any, error) {
 		return s.engine.Open(r.Context(), request)
 	})
@@ -74,13 +77,6 @@ func (s *server) routes() http.Handler {
 	route(mux, "GET /v1/sessions/{id}/operations/{operation}", wait)
 	route(mux, "POST /v1/sessions/{id}/operations/{operation}/cancel", func(r *http.Request) (any, error) {
 		return s.engine.Cancel(r.PathValue("id"), r.PathValue("operation"))
-	})
-	route(mux, "GET /v1/sessions/{id}/events", func(r *http.Request) (any, error) {
-		after, limit, err := eventQuery(r)
-		if err != nil {
-			return nil, err
-		}
-		return s.engine.Events(r.PathValue("id"), after, limit)
 	})
 	mux.HandleFunc("GET /v1/sessions/{id}/watch", s.watch)
 	routeJSON(mux, "POST /v1/sessions/{id}/files", func(r *http.Request, request model.FileRequest) (any, error) {
@@ -135,7 +131,7 @@ func respond(w http.ResponseWriter, value any, err error) {
 		switch failure.Code {
 		case "NOT_FOUND":
 			status = http.StatusNotFound
-		case "AUTH_REQUIRED", "MFA_REQUIRED", "CAPTCHA_REQUIRED":
+		case "AUTH_REQUIRED", "MFA_REQUIRED":
 			status = http.StatusUnauthorized
 		case "PERMISSION_DENIED":
 			status = http.StatusForbidden
@@ -167,27 +163,20 @@ func milliseconds(r *http.Request, name string) (time.Duration, error) {
 	return time.Duration(number) * time.Millisecond, nil
 }
 
-func eventQuery(r *http.Request) (uint64, int, error) {
-	var after uint64
-	var err error
-	if value := r.URL.Query().Get("after"); value != "" {
-		after, err = strconv.ParseUint(value, 10, 64)
-		if err != nil {
-			return 0, 0, model.Errorf("INVALID_ARGUMENT", "after must be a nonnegative cursor")
-		}
+func eventAfter(r *http.Request) (uint64, error) {
+	value := r.URL.Query().Get("after")
+	if value == "" {
+		return 0, nil
 	}
-	limit := 100
-	if value := r.URL.Query().Get("limit"); value != "" {
-		limit, err = strconv.Atoi(value)
-		if err != nil || limit < 1 || limit > 1000 {
-			return 0, 0, model.Errorf("INVALID_ARGUMENT", "limit must be between 1 and 1000")
-		}
+	after, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		return 0, model.Errorf("INVALID_ARGUMENT", "after must be a nonnegative cursor")
 	}
-	return after, limit, nil
+	return after, nil
 }
 
 func (s *server) watch(w http.ResponseWriter, r *http.Request) {
-	after, _, err := eventQuery(r)
+	after, err := eventAfter(r)
 	if err != nil {
 		respond(w, nil, err)
 		return

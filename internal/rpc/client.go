@@ -42,8 +42,12 @@ func (c *Client) Health(ctx context.Context) (Health, error) {
 	return health, err
 }
 
+// callTimeout leaves margin over the longest bounded wait a daemon call may
+// perform, so a valid wait_ms is not cut short by the transport deadline.
+const callTimeout = model.MaxWaitMS*time.Millisecond + 30*time.Second
+
 func (c *Client) Call(ctx context.Context, method, path string, body, out any) error {
-	callContext, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	callContext, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	var input io.Reader
 	if body != nil {

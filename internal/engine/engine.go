@@ -100,24 +100,45 @@ func (e *Engine) notify() {
 	e.mu.Unlock()
 }
 
-func (e *Engine) commit(session *model.Session, operation *model.Operation, event *model.Event, hash string) error {
-	if err := e.store.Commit(session, operation, event, hash); err != nil {
+func (e *Engine) commit(change store.Commit) error {
+	if err := e.store.Commit(change); err != nil {
 		return fmt.Errorf("persist session state: %w", err)
 	}
 	e.notify()
 	return nil
 }
 
+// finishOperation persists a terminal operation snapshot, optionally removes
+// its running handle, and wakes waiters. Callers own the running snapshot lock
+// and any session lock required by their state transition.
+func (e *Engine) finishOperation(running *runningOperation, operation model.Operation, session *model.Session, unregister bool) error {
+	event := model.Event{SessionID: operation.SessionID, OperationID: operation.ID, Type: "operation." + operation.State, Operation: &operation, Session: session}
+	change := store.Commit{Operation: &operation, Event: &event}
+	if session != nil {
+		change.Session = session
+	}
+	persistErr := e.commit(change)
+	if persistErr != nil {
+		slog.Error("persist operation completion", "operation_id", operation.ID, "error", persistErr)
+	}
+	if unregister {
+		e.mu.Lock()
+		delete(e.operations, operation.ID)
+		e.mu.Unlock()
+	}
+	running.closeDone()
+	return persistErr
+}
+
 func (e *Engine) Open(ctx context.Context, request model.OpenRequest) (model.Session, error) {
 	if request.Profile == "" {
 		request.Profile = "default"
 	}
-	if request.Transport == "" {
-		request.Transport = "auto"
+	transport, err := model.NormalizeTransport(request.Transport)
+	if err != nil {
+		return model.Session{}, err
 	}
-	if request.Transport != "auto" && request.Transport != "native" && request.Transport != "web" {
-		return model.Session{}, model.Errorf("INVALID_ARGUMENT", "transport must be auto, native, or web")
-	}
+	request.Transport = transport
 	if request.Columns == 0 {
 		request.Columns = 120
 	}
@@ -161,7 +182,7 @@ func (e *Engine) Open(ctx context.Context, request model.OpenRequest) (model.Ses
 	session := model.Session{ID: "s_" + rand.Text(), Target: target, State: "opening", Transport: terminal.Transport(), ContextReset: true, PreviousSessionID: request.PreviousSessionID, CreatedAt: time.Now().UTC(), Notice: "New shell. Previous cd, exported variables, aliases, and user switching are not inherited. Verify the returned cwd and identity before continuing."}
 	managed := &managedSession{snapshot: session, terminal: terminal, rawToken: rand.Text()}
 	event := model.Event{SessionID: session.ID, Type: "session.opening", Session: &session}
-	if err := e.commit(&session, nil, &event, ""); err != nil {
+	if err := e.commit(store.Commit{Session: &session, Event: &event}); err != nil {
 		_ = terminal.Close()
 		return model.Session{}, err
 	}
@@ -303,7 +324,7 @@ func (e *Engine) submit(managed *managedSession, request model.RunRequest, kind 
 	managed.snapshot.State = "busy"
 	managed.snapshot.ActiveOperationID = operation.ID
 	event := model.Event{SessionID: operation.SessionID, OperationID: operation.ID, Type: "operation.started", Operation: &operation}
-	if err := e.commit(&managed.snapshot, &operation, &event, hash); err != nil {
+	if err := e.commit(store.Commit{Session: &managed.snapshot, Operation: &operation, Event: &event, RequestHash: hash}); err != nil {
 		managed.active = nil
 		managed.snapshot.State = "open"
 		managed.snapshot.ActiveOperationID = ""
@@ -371,9 +392,7 @@ func (e *Engine) dispatchUncertain(running *runningOperation, writeErr error) (m
 	if !changed {
 		return operation, nil
 	}
-	running.closeDone()
-	event := model.Event{SessionID: operation.SessionID, OperationID: operation.ID, Type: "operation.unknown", Operation: &operation}
-	if persistErr := e.commit(nil, &operation, &event, ""); persistErr != nil {
+	if persistErr := e.finishOperation(running, operation, nil, false); persistErr != nil {
 		return model.Operation{}, errors.Join(writeErr, persistErr)
 	}
 	e.workers.Go(func() { _, _ = e.closeSession(operation.SessionID, "dispatch_uncertain") })
@@ -422,7 +441,7 @@ func (e *Engine) output(managed *managedSession, data []byte) {
 		action = inspectPolicyOutput(current, managed.rawReady, data)
 		current.mu.Unlock()
 	}
-	if err := e.commit(nil, nil, &event, ""); err != nil {
+	if err := e.commit(store.Commit{Event: &event}); err != nil {
 		slog.Error("persist terminal output", "session_id", managed.snapshot.ID, "error", err)
 	}
 	terminal := managed.terminal
@@ -475,15 +494,8 @@ func (e *Engine) completeStoppedOperation(managed *managedSession, running *runn
 	managed.snapshot.State = "open"
 	managed.snapshot.ActiveOperationID = ""
 	managed.snapshot.Notice = ""
-	event := model.Event{SessionID: operation.SessionID, OperationID: operation.ID, Type: "operation." + operation.State, Operation: &operation, Session: &managed.snapshot}
-	if err := e.commit(&managed.snapshot, &operation, &event, ""); err != nil {
-		slog.Error("persist stopped operation", "session_id", managed.snapshot.ID, "error", err)
-	}
 	managed.active = nil
-	e.mu.Lock()
-	delete(e.operations, operation.ID)
-	e.mu.Unlock()
-	running.closeDone()
+	_ = e.finishOperation(running, operation, &managed.snapshot, true)
 }
 
 func (e *Engine) control(managed *managedSession, token, kind string, payload []byte) bool {
@@ -541,15 +553,8 @@ func (e *Engine) control(managed *managedSession, token, kind string, payload []
 	managed.snapshot.State = "open"
 	managed.snapshot.ActiveOperationID = ""
 	operation := active.snapshot
-	event := model.Event{SessionID: operation.SessionID, OperationID: operation.ID, Type: "operation." + operation.State, Operation: &operation, Session: &managed.snapshot}
-	if err := e.commit(&managed.snapshot, &operation, &event, ""); err != nil {
-		slog.Error("persist command completion", "session_id", managed.snapshot.ID, "error", err)
-	}
 	managed.active = nil
-	e.mu.Lock()
-	delete(e.operations, operation.ID)
-	e.mu.Unlock()
-	active.closeDone()
+	_ = e.finishOperation(active, operation, &managed.snapshot, true)
 	return true
 }
 
@@ -633,7 +638,7 @@ func (e *Engine) Input(sessionID string, request model.InputRequest) (model.Sess
 	managed.snapshot.Context = nil
 	managed.snapshot.Notice = "Raw terminal input may change cwd or identity. Context is unverified until the next managed command completes."
 	event := model.Event{SessionID: sessionID, Type: "session.context_unverified", Session: &managed.snapshot}
-	if err := e.commit(&managed.snapshot, nil, &event, ""); err != nil {
+	if err := e.commit(store.Commit{Session: &managed.snapshot, Event: &event}); err != nil {
 		return model.Session{}, err
 	}
 	return managed.snapshot, nil
@@ -733,20 +738,19 @@ func (e *Engine) closeSession(sessionID, reason string) (model.Session, error) {
 			active.snapshot.Output, active.snapshot.OutputTruncated = active.preview.snapshot()
 			active.snapshot.Notice = "Connection closed without a completion record. The remote outcome is unknown; do not replay automatically."
 			operation := active.snapshot
-			event := model.Event{SessionID: sessionID, OperationID: operation.ID, Type: "operation.unknown", Operation: &operation}
-			if err := e.commit(nil, &operation, &event, ""); err != nil {
-				slog.Error("persist interrupted operation", "session_id", sessionID, "error", err)
-			}
+			_ = e.finishOperation(active, operation, nil, true)
+			active.mu.Unlock()
+		} else {
+			active.mu.Unlock()
+			e.mu.Lock()
+			delete(e.operations, active.snapshot.ID)
+			e.mu.Unlock()
+			active.closeDone()
 		}
-		active.mu.Unlock()
-		e.mu.Lock()
-		delete(e.operations, active.snapshot.ID)
-		e.mu.Unlock()
-		active.closeDone()
 	}
 	snapshot := managed.snapshot
 	event := model.Event{SessionID: sessionID, Type: "session.closed", Session: &snapshot}
-	persistErr := e.commit(&snapshot, nil, &event, "")
+	persistErr := e.commit(store.Commit{Session: &snapshot, Event: &event})
 	managed.mu.Unlock()
 	e.mu.Lock()
 	delete(e.sessions, sessionID)
@@ -804,7 +808,7 @@ func (e *Engine) AuthRequired(profile string, failure *model.Error) error {
 			continue
 		}
 		event := model.Event{SessionID: session.ID, Type: "auth.required", Error: failure}
-		if err := e.commit(nil, nil, &event, ""); err != nil {
+		if err := e.commit(store.Commit{Event: &event}); err != nil {
 			return err
 		}
 	}

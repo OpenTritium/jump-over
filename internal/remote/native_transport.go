@@ -167,7 +167,7 @@ func (t *nativeTerminal) Resize(columns, rows int) error {
 }
 
 // Transport identifies the channel for the session snapshot.
-func (t *nativeTerminal) Transport() string { return transportLabelNative }
+func (t *nativeTerminal) Transport() string { return model.TransportNative }
 
 // Close stops the shell, drops the connection, and expires the connection
 // token. 404 responses during expiry are success: the token was consumed.
@@ -199,10 +199,9 @@ func (n *nativeFiles) Close() error {
 
 // nativeFiles implements model.Files over the native SFTP subsystem.
 type nativeFiles struct {
-	endpoint  *sshEndpoint
-	client    *sftp.Client
-	once      sync.Once
-	transport string
+	endpoint *sshEndpoint
+	client   *sftp.Client
+	once     sync.Once
 }
 
 // openNativeFiles starts the SFTP subsystem with its own connection token so
@@ -215,12 +214,12 @@ func (f *Factory) openNativeFiles(ctx context.Context, target model.Target) (mod
 	client, err := sftp.NewClient(endpoint.client)
 	if err != nil {
 		endpoint.teardown()
-		return nil, fmt.Errorf("start native SFTP subsystem: %w", scrubError(err))
+		return nil, fmt.Errorf("start native SFTP subsystem: %w", err)
 	}
-	return &nativeFiles{endpoint: endpoint, client: client, transport: transportLabelNative}, nil
+	return &nativeFiles{endpoint: endpoint, client: client}, nil
 }
 
-func (n *nativeFiles) Transport() string { return n.transport }
+func (n *nativeFiles) Transport() string { return model.TransportNative }
 
 func symlinkNotAllowed(path string) error {
 	return model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", path)
@@ -454,14 +453,8 @@ func (n *nativeFiles) Write(ctx context.Context, raw string, source io.Reader, s
 		if linkErr != nil {
 			return model.FileInfo{}, linkErr
 		}
-		if symlink {
-			return model.FileInfo{}, symlinkNotAllowed(cleaned)
-		}
-		if info.IsDir() {
-			return model.FileInfo{}, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; choose a file path", cleaned)
-		}
-		if !overwrite {
-			return model.FileInfo{}, model.Errorf("ALREADY_EXISTS", "remote path %s exists; set overwrite=true to replace it", cleaned)
+		if err := validateUploadDestination(cleaned, true, symlink, info.IsDir(), overwrite); err != nil {
+			return model.FileInfo{}, err
 		}
 	case !errors.Is(statErr, os.ErrNotExist):
 		return model.FileInfo{}, convertSFTPError("stat", cleaned, statErr)
@@ -477,7 +470,7 @@ func (n *nativeFiles) Write(ctx context.Context, raw string, source io.Reader, s
 	cleanupStage := func() { _ = n.client.Remove(stage) }
 	if err := errors.Join(copyErr, closeErr); err != nil {
 		cleanupStage()
-		if errors.Is(err, sftp.ErrSSHFxConnectionLost) || errors.Is(err, sftp.ErrSSHFxNoConnection) {
+		if isSFTPConnectionLost(err) {
 			return model.FileInfo{}, model.Errorf("SESSION_CLOSED", "the SFTP channel lost its connection during upload of %s", cleaned)
 		}
 		return model.FileInfo{}, fmt.Errorf("upload %s: %w", cleaned, err)
@@ -501,17 +494,9 @@ func (n *nativeFiles) Write(ctx context.Context, raw string, source io.Reader, s
 			cleanupStage()
 			return model.FileInfo{}, linkErr
 		}
-		if symlink {
+		if err := validateUploadDestination(cleaned, true, symlink, current.IsDir(), overwrite); err != nil {
 			cleanupStage()
-			return model.FileInfo{}, symlinkNotAllowed(cleaned)
-		}
-		if current.IsDir() {
-			cleanupStage()
-			return model.FileInfo{}, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; choose a file path", cleaned)
-		}
-		if !overwrite {
-			cleanupStage()
-			return model.FileInfo{}, model.Errorf("ALREADY_EXISTS", "remote path %s exists; set overwrite=true to replace it", cleaned)
+			return model.FileInfo{}, err
 		}
 	}
 	if recheckErr == nil {
@@ -756,6 +741,9 @@ func (r *cancellableReadCloser) Read(p []byte) (int, error) {
 	count, err := r.file.Read(p)
 	if err != nil && !errors.Is(err, io.EOF) {
 		r.Close()
+		if isSFTPConnectionLost(err) {
+			return count, model.Errorf("SESSION_CLOSED", "the SFTP channel lost its connection while reading")
+		}
 	}
 	return count, err
 }
@@ -795,6 +783,17 @@ func copyWithContext(ctx context.Context, writer io.Writer, source io.Reader) (i
 	}
 }
 
+func isSFTPConnectionLost(err error) bool {
+	if errors.Is(err, sftp.ErrSSHFxConnectionLost) || errors.Is(err, sftp.ErrSSHFxNoConnection) {
+		return true
+	}
+	if status, ok := errors.AsType[*sftp.StatusError](err); ok {
+		code := status.FxCode()
+		return code == sftp.ErrSSHFxConnectionLost || code == sftp.ErrSSHFxNoConnection
+	}
+	return false
+}
+
 // convertSFTPError maps transport failures onto structured errors.
 func convertSFTPError(op, path string, err error) error {
 	if err == nil {
@@ -814,11 +813,9 @@ func convertSFTPError(op, path string, err error) error {
 			return model.Errorf("NOT_FOUND", "remote path %s does not exist", path)
 		case sftp.ErrSSHFxBadMessage:
 			return model.Errorf("INVALID_ARGUMENT", "remote %s of %s failed: bad message", op, path)
-		case sftp.ErrSSHFxNoConnection, sftp.ErrSSHFxConnectionLost:
-			return model.Errorf("SESSION_CLOSED", "the SFTP channel lost its connection during %s", op)
 		}
 	}
-	if errors.Is(err, sftp.ErrSSHFxConnectionLost) {
+	if isSFTPConnectionLost(err) {
 		return model.Errorf("SESSION_CLOSED", "the SFTP channel lost its connection during %s", op)
 	}
 	if errors.Is(err, sftp.ErrSSHFxOpUnsupported) {

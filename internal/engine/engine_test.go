@@ -30,7 +30,12 @@ func (shellGateway) Logout(context.Context, string) error                       
 func (shellGateway) Assets(context.Context, string, string) ([]model.Asset, error) { return nil, nil }
 
 func (shellGateway) Resolve(_ context.Context, r model.OpenRequest) (model.Target, error) {
-	return model.Target{Profile: r.Profile, Asset: model.Asset{ID: r.Asset}, Account: model.Account{Username: "local"}}, nil
+	return model.Target{
+		Profile:   r.Profile,
+		Asset:     model.Asset{ID: r.Asset},
+		Account:   model.Account{Username: "local", Actions: []string{"connect", "download", "upload", "delete"}},
+		Protocols: []string{"ssh", "sftp"},
+	}, nil
 }
 
 func (shellGateway) Connection(context.Context, model.Target, string, string) (model.Connection, error) {
@@ -352,7 +357,7 @@ func (b *blockingWriteTerminal) Close() error {
 func TestSubmitReleasesSessionLockDuringTerminalWrite(t *testing.T) {
 	e := testEngine(t)
 	session := model.Session{ID: "s_blocked_write", State: "open"}
-	if err := e.store.Commit(&session, nil, nil, ""); err != nil {
+	if err := e.store.Commit(store.Commit{Session: &session}); err != nil {
 		t.Fatal(err)
 	}
 	terminal := &blockingWriteTerminal{

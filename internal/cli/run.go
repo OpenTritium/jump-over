@@ -38,12 +38,12 @@ func (c *runCmd) Run(env *cmdEnv) error {
 	if err := env.emit(op); err != nil {
 		return err
 	}
-	return operationExit(env, op)
+	return operationExit(op)
 }
 
 // operationExit reports a finished operation through the exit status; a
 // running handle is a normal outcome, not an error.
-func operationExit(env *cmdEnv, op *model.Operation) error {
+func operationExit(op *model.Operation) error {
 	if op == nil {
 		return nil
 	}
@@ -192,5 +192,5 @@ func (c *readCmd) Run(env *cmdEnv) error {
 	if err := env.emit(op); err != nil {
 		return err
 	}
-	return operationExit(env, op)
+	return operationExit(op)
 }

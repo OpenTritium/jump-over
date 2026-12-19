@@ -65,10 +65,8 @@ type elfinderResponse struct {
 type webFiles struct {
 	connection *koKoConnection
 	assetID    string
-	sid        string
 	root       elfinderEntry
 	client     *webClient
-	transport  string
 	once       sync.Once
 }
 
@@ -82,7 +80,7 @@ func (f *Factory) openWebFiles(ctx context.Context, target model.Target) (model.
 		return nil, err
 	}
 	client := newWebClient(connection.conn, connection.conn.BaseURL, sid)
-	session := &webFiles{connection: connection, assetID: target.Asset.ID, sid: sid, client: client, transport: transportLabelWeb}
+	session := &webFiles{connection: connection, assetID: target.Asset.ID, client: client}
 	root, err := session.openRoot(ctx)
 	if err != nil {
 		session.Close()
@@ -115,14 +113,10 @@ func (s *webFiles) request(ctx context.Context, command string, params url.Value
 	return s.client.command(ctx, s.assetID, command, params)
 }
 
-func (s *webFiles) Transport() string { return s.transport }
+func (s *webFiles) Transport() string { return model.TransportWeb }
 
 func elfinderSymlink(entry elfinderEntry) bool {
 	return strings.Contains(strings.ToLower(entry.Mime), "symlink")
-}
-
-func webSymlinkNotAllowed(path string) error {
-	return model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", path)
 }
 
 // openDirectory lists one directory entry's children.
@@ -275,7 +269,7 @@ func (s *webFiles) Read(ctx context.Context, raw string) (io.ReadCloser, error) 
 		return nil, err
 	}
 	if elfinderSymlink(entry) {
-		return nil, webSymlinkNotAllowed(cleaned)
+		return nil, symlinkNotAllowed(cleaned)
 	}
 	if entry.Mime == elfinderMimeDirectory {
 		return nil, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; download a regular file", cleaned)
@@ -320,14 +314,13 @@ func (s *webFiles) Write(ctx context.Context, raw string, source io.Reader, size
 	if err != nil {
 		return model.FileInfo{}, err
 	}
-	if exists && elfinderSymlink(existing) {
-		return model.FileInfo{}, webSymlinkNotAllowed(cleaned)
-	}
-	if exists && existing.Mime == elfinderMimeDirectory {
-		return model.FileInfo{}, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; choose a file path", cleaned)
-	}
-	if exists && !overwrite {
-		return model.FileInfo{}, model.Errorf("ALREADY_EXISTS", "remote path %s exists; set overwrite=true to replace it", cleaned)
+	if err := validateUploadDestination(cleaned,
+		exists,
+		exists && elfinderSymlink(existing),
+		exists && existing.Mime == elfinderMimeDirectory,
+		overwrite,
+	); err != nil {
+		return model.FileInfo{}, err
 	}
 	tempName := "jumpover-" + rand.Text() + "-tmp"
 	tempPath := remoteJoin(parentPath, tempName)
@@ -355,19 +348,14 @@ func (s *webFiles) Write(ctx context.Context, raw string, source io.Reader, size
 		cleanupTemp()
 		return model.FileInfo{}, err
 	}
-	if exists {
-		if elfinderSymlink(existing) {
-			cleanupTemp()
-			return model.FileInfo{}, webSymlinkNotAllowed(cleaned)
-		}
-		if existing.Mime == elfinderMimeDirectory {
-			cleanupTemp()
-			return model.FileInfo{}, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; choose a file path", cleaned)
-		}
-		if !overwrite {
-			cleanupTemp()
-			return model.FileInfo{}, model.Errorf("ALREADY_EXISTS", "remote path %s exists; set overwrite=true to replace it", cleaned)
-		}
+	if err := validateUploadDestination(cleaned,
+		exists,
+		exists && elfinderSymlink(existing),
+		exists && existing.Mime == elfinderMimeDirectory,
+		overwrite,
+	); err != nil {
+		cleanupTemp()
+		return model.FileInfo{}, err
 	}
 	if exists {
 		backupName := "jumpover-" + rand.Text() + "-bak"
@@ -413,7 +401,7 @@ func (s *webFiles) Mkdir(ctx context.Context, raw string) error {
 		return err
 	}
 	if cleaned == "/" {
-		return model.Errorf("INVALID_ARGUMENT", "remote root directory already exists")
+		return model.Errorf("ALREADY_EXISTS", "remote root directory already exists")
 	}
 	parent, err := s.resolve(ctx, remoteDirName(cleaned))
 	if err != nil {
@@ -449,7 +437,7 @@ func (s *webFiles) Rename(ctx context.Context, raw, destination string, overwrit
 		return err
 	}
 	if elfinderSymlink(entry) {
-		return webSymlinkNotAllowed(source)
+		return symlinkNotAllowed(source)
 	}
 	parent, err := s.resolve(ctx, remoteDirName(target))
 	if err != nil {
@@ -459,7 +447,7 @@ func (s *webFiles) Rename(ctx context.Context, raw, destination string, overwrit
 		return err
 	} else if exists {
 		if elfinderSymlink(existing) && overwrite {
-			return webSymlinkNotAllowed(target)
+			return symlinkNotAllowed(target)
 		}
 		if overwrite {
 			return model.Errorf("NATIVE_UNAVAILABLE", "web transport cannot atomically overwrite rename destination %s; remove it explicitly first", target)
@@ -484,7 +472,7 @@ func (s *webFiles) Remove(ctx context.Context, raw string, recursive bool) error
 		return err
 	}
 	if elfinderSymlink(entry) {
-		return webSymlinkNotAllowed(cleaned)
+		return symlinkNotAllowed(cleaned)
 	}
 	if entry.Mime == elfinderMimeDirectory {
 		if !recursive {
@@ -506,7 +494,7 @@ func (s *webFiles) Remove(ctx context.Context, raw string, recursive bool) error
 
 func (s *webFiles) validateRemovableTree(ctx context.Context, entry elfinderEntry, fullPath string) error {
 	if elfinderSymlink(entry) {
-		return webSymlinkNotAllowed(fullPath)
+		return symlinkNotAllowed(fullPath)
 	}
 	if entry.Mime != elfinderMimeDirectory {
 		return nil

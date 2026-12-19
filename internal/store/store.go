@@ -52,7 +52,16 @@ func Open(cfg config.Config) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
-func (s *Store) Commit(session *model.Session, operation *model.Operation, event *model.Event, requestHash string) error {
+// Commit describes one atomic state change persisted for a session.
+type Commit struct {
+	Session     *model.Session
+	Operation   *model.Operation
+	Event       *model.Event
+	RequestHash string
+}
+
+func (s *Store) Commit(change Commit) error {
+	session, operation, event := change.Session, change.Operation, change.Event
 	return s.db.Update(func(tx *bolt.Tx) error {
 		var id string
 		switch {
@@ -90,12 +99,12 @@ func (s *Store) Commit(session *model.Session, operation *model.Operation, event
 			if err := operations.Put([]byte(operation.ID), data); err != nil {
 				return err
 			}
-			if requestHash != "" && operation.RequestID != "" {
+			if change.RequestHash != "" && operation.RequestID != "" {
 				requests, err := bucket.CreateBucketIfNotExists(requestsBucket)
 				if err != nil {
 					return err
 				}
-				record, err := json.Marshal(requestRecord{Hash: requestHash, OperationID: operation.ID})
+				record, err := json.Marshal(requestRecord{Hash: change.RequestHash, OperationID: operation.ID})
 				if err != nil {
 					return err
 				}
@@ -326,13 +335,13 @@ func (s *Store) Recover() error {
 			operation.FinishedAt = &now
 			operation.Notice = "Transport ownership was lost. Inspect the remote machine before retrying; the command is not replayed."
 			event := model.Event{SessionID: session.ID, OperationID: operation.ID, Type: "operation.unknown", Operation: &operation}
-			if err := s.Commit(nil, &operation, &event, ""); err != nil {
+			if err := s.Commit(Commit{Operation: &operation, Event: &event}); err != nil {
 				return err
 			}
 		}
 		session.ActiveOperationID = ""
 		event := model.Event{SessionID: session.ID, Type: "session.closed", Session: &session}
-		if err := s.Commit(&session, nil, &event, ""); err != nil {
+		if err := s.Commit(Commit{Session: &session, Event: &event}); err != nil {
 			return err
 		}
 	}

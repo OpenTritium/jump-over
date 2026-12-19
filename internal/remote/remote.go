@@ -14,14 +14,7 @@ import (
 	"github.com/OpenTritium/jump-over/internal/model"
 )
 
-const (
-	transportAuto   = "auto"
-	transportNative = "native"
-	transportWeb    = "web"
-)
-
 type Factory struct {
-	cfg               config.Config
 	gateway           model.Gateway
 	hosts             *hostKeyStore
 	keepAliveInterval time.Duration
@@ -36,7 +29,7 @@ func New(cfg config.Config, gateway model.Gateway) (*Factory, error) {
 	if strings.TrimSpace(cfg.KnownHosts) == "" {
 		return nil, errors.New("remote: known hosts path is required")
 	}
-	factory := &Factory{cfg: cfg, gateway: gateway, hosts: &hostKeyStore{path: cfg.KnownHosts}, keepAliveInterval: 30 * time.Second, keepAliveTimeout: 10 * time.Second}
+	factory := &Factory{gateway: gateway, hosts: &hostKeyStore{path: cfg.KnownHosts}, keepAliveInterval: 30 * time.Second, keepAliveTimeout: 10 * time.Second}
 	return factory, nil
 }
 
@@ -48,19 +41,6 @@ func (f *Factory) expireToken(conn model.Connection) {
 	}
 }
 
-func normalizeTransport(transport string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(transport)) {
-	case "", transportAuto:
-		return transportAuto, nil
-	case transportNative:
-		return transportNative, nil
-	case transportWeb:
-		return transportWeb, nil
-	default:
-		return "", model.Errorf("INVALID_ARGUMENT", "transport must be auto, native, or web")
-	}
-}
-
 // OpenTerminal opens a persistent raw terminal. "auto" prefers native SSH and
 // only falls back to KoKo when connection establishment fails for a reason
 // other than authentication or host-key rejection.
@@ -68,7 +48,7 @@ func (f *Factory) OpenTerminal(ctx context.Context, target model.Target, transpo
 	if err := model.ValidateDimensions(columns, rows); err != nil {
 		return nil, err
 	}
-	kind, err := normalizeTransport(transport)
+	kind, err := model.NormalizeTransport(transport)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +60,7 @@ func (f *Factory) OpenTerminal(ctx context.Context, target model.Target, transpo
 
 // OpenFiles opens an independent file channel bound to the login account.
 func (f *Factory) OpenFiles(ctx context.Context, target model.Target, transport string) (model.Files, error) {
-	kind, err := normalizeTransport(transport)
+	kind, err := model.NormalizeTransport(transport)
 	if err != nil {
 		return nil, err
 	}
@@ -94,9 +74,9 @@ func (f *Factory) OpenFiles(ctx context.Context, target model.Target, transport 
 // policy exactly once for terminals and files.
 func openTransport[T any](kind, label string, native, web func() (T, error)) (T, error) {
 	switch kind {
-	case transportNative:
+	case model.TransportNative:
 		return native()
-	case transportWeb:
+	case model.TransportWeb:
 		return web()
 	default:
 		result, nativeErr := native()
@@ -127,8 +107,7 @@ func canFallback(err error) bool {
 	}
 	if known, ok := errors.AsType[*model.Error](err); ok {
 		switch known.Code {
-		case "AUTH_REQUIRED", "AUTH_FAILED", "MFA_REQUIRED", "CAPTCHA_REQUIRED",
-			"PERMISSION_DENIED", "HOST_KEY_MISMATCH", "HOST_KEY_REVOKED",
+		case "AUTH_REQUIRED", "MFA_REQUIRED", "PERMISSION_DENIED", "HOST_KEY_MISMATCH", "HOST_KEY_REVOKED",
 			"APPROVAL_REQUIRED", "INVALID_ARGUMENT", "NOT_FOUND", "CONFIRM_REQUIRED", "SESSION_LIMIT":
 			return false
 		}
@@ -179,4 +158,19 @@ func remoteJoin(dir, name string) string {
 		return "/" + name
 	}
 	return dir + "/" + name
+}
+
+// validateUploadDestination applies the shared preflight and recheck rules for
+// staged file publication across native and web transports.
+func validateUploadDestination(path string, exists, symlink, directory, overwrite bool) error {
+	switch {
+	case symlink:
+		return symlinkNotAllowed(path)
+	case directory:
+		return model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; choose a file path", path)
+	case exists && !overwrite:
+		return model.Errorf("ALREADY_EXISTS", "remote path %s exists; set overwrite=true to replace it", path)
+	default:
+		return nil
+	}
 }

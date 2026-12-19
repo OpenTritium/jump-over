@@ -275,12 +275,11 @@ func TestDialSSHExpiresTokenOnFailure(t *testing.T) {
 	tokenValue := "token-value-123456"
 	gateway.connection = func(protocol, method string) (model.Connection, error) {
 		return model.Connection{
-			Host:       "127.0.0.1",
-			Port:       1, // nothing listens here
-			Username:   "JMS-token-id",
-			Password:   tokenValue,
-			TokenID:    "token-id",
-			TokenValue: tokenValue,
+			Host:     "127.0.0.1",
+			Port:     1, // nothing listens here
+			Username: "JMS-token-id",
+			Password: tokenValue,
+			TokenID:  "token-id",
 		}, nil
 	}
 	factory, _ := newTestFactory(t, gateway)
@@ -309,24 +308,6 @@ func TestDialSSHRequiresCredentials(t *testing.T) {
 	var known *model.Error
 	if !errors.As(err, &known) || known.Code != "AUTH_REQUIRED" {
 		t.Fatalf("missing credentials error = %v, want AUTH_REQUIRED", err)
-	}
-}
-
-func TestNativeCredentialsComposition(t *testing.T) {
-	cases := []struct {
-		conn model.Connection
-		user string
-		pass string
-	}{
-		{conn: model.Connection{Username: "u", Password: "p"}, user: "u", pass: "p"},
-		{conn: model.Connection{TokenID: "id", TokenValue: "value"}, user: "JMS-id", pass: "value"},
-		{conn: model.Connection{Username: "u"}, user: "u", pass: ""},
-	}
-	for index, item := range cases {
-		user, pass := nativeCredentials(item.conn)
-		if user != item.user || pass != item.pass {
-			t.Errorf("case %d: got %q/%q want %q/%q", index, user, pass, item.user, item.pass)
-		}
 	}
 }
 
@@ -359,7 +340,7 @@ func TestNativeTerminalRoundTripAndClose(t *testing.T) {
 	gateway := &stubGateway{}
 	host, port := startStubSSH(t, "JMS-token-id", "tokenvalue", true)
 	gateway.connection = func(protocol, method string) (model.Connection, error) {
-		return model.Connection{Host: host, Port: port, TokenID: "token-id", TokenValue: "tokenvalue"}, nil
+		return model.Connection{Host: host, Port: port, Username: "JMS-token-id", Password: "tokenvalue", TokenID: "token-id"}, nil
 	}
 	factory, _ := newTestFactory(t, gateway)
 	terminal, err := factory.OpenTerminal(context.Background(), testTarget(), "native", 80, 24)
@@ -419,7 +400,7 @@ func TestNativeTerminalKeepAliveKeepsAliveOnUnsupportedRequest(t *testing.T) {
 	gateway := &stubGateway{}
 	host, port := startStubSSH(t, "JMS-token-id", "tokenvalue", true)
 	gateway.connection = func(string, string) (model.Connection, error) {
-		return model.Connection{Host: host, Port: port, TokenID: "token-id", TokenValue: "tokenvalue"}, nil
+		return model.Connection{Host: host, Port: port, Username: "JMS-token-id", Password: "tokenvalue", TokenID: "token-id"}, nil
 	}
 	factory, _ := newTestFactory(t, gateway)
 	factory.keepAliveInterval, factory.keepAliveTimeout = 10*time.Millisecond, 100*time.Millisecond
@@ -481,7 +462,7 @@ func TestFactoryRequiresGatewayAndKnownHosts(t *testing.T) {
 func TestWebTerminalExpiresTokenOnFailedEstablishment(t *testing.T) {
 	gateway := &stubGateway{}
 	gateway.connection = func(protocol, method string) (model.Connection, error) {
-		return model.Connection{Host: "127.0.0.1", Port: 1, TokenID: "id", TokenValue: "v"}, nil
+		return model.Connection{Host: "127.0.0.1", Port: 1, TokenID: "id"}, nil
 	}
 	factory, _ := newTestFactory(t, gateway)
 	_, err := factory.OpenTerminal(context.Background(), testTarget(), "web", 80, 24)
@@ -514,7 +495,7 @@ func TestNativeStderrAndRemoteClosure(t *testing.T) {
 		_ = channel.Close()
 	})
 	gateway := &stubGateway{connection: func(string, string) (model.Connection, error) {
-		return model.Connection{Host: host, Port: port, TokenID: "token-id", TokenValue: "tokenvalue"}, nil
+		return model.Connection{Host: host, Port: port, Username: "JMS-token-id", Password: "tokenvalue", TokenID: "token-id"}, nil
 	}}
 	factory, _ := newTestFactory(t, gateway)
 	terminal, err := factory.OpenTerminal(t.Context(), testTarget(), "native", 80, 24)

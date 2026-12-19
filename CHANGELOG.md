@@ -13,7 +13,14 @@
 
 ### Fixed
 
+- `jump open --timeout` 现在真正限制打开会话的等待时间；此前该参数只解析未生效。
+- `jump --json=false fs stat` 与其他文件列表统一输出可读表格，不再退化为 JSON。
+- MCP `run`、`wait`、`files` 的 `wait_ms` / `timeout_ms` 显式传 `0` 时立即返回操作句柄，与 CLI 和 `read` 语义一致；省略时仍使用默认等待预算。
 - KoKo Web SFTP 正确解析 elFinder `read`/`write` 数值标志并映射 `alias` 为 `link_target`，修复真实 JumpServer v4.10.13 上 Web SFTP 报 “non-JSON response” 的问题；响应解码失败时错误包含 HTTP 状态与响应片段便于排查。
+
+### Removed
+
+- 移除未使用的本地 CLI 控制接口 `GET /v1/sessions/{id}/events`；事件补读统一使用 `watch` 与 `Engine.Events`。
 
 ### Changed
 

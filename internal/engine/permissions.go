@@ -24,13 +24,8 @@ func accountLabel(target model.Target) string {
 	}
 }
 
-// checkProtocol enforces permed_protocols when the gateway resolved them.
-// A nil slice means the target came from a legacy or synthetic gateway that
-// does not expose protocol permissions.
+// checkProtocol enforces the protocol list resolved by the gateway.
 func checkProtocol(target model.Target, protocol string) error {
-	if target.Protocols == nil {
-		return nil
-	}
 	for _, granted := range target.Protocols {
 		if strings.EqualFold(granted, protocol) {
 			return nil
@@ -43,12 +38,8 @@ func checkProtocol(target model.Target, protocol string) error {
 	return model.Errorf("PERMISSION_DENIED", "account %s on asset %s is not authorized for %s; authorized protocols: %s", accountLabel(target), targetLabel(target), protocol, available)
 }
 
-// checkAccountAction enforces the action list returned by JumpServer. A nil
-// slice means action metadata was not provided.
+// checkAccountAction enforces the action list returned by JumpServer.
 func checkAccountAction(target model.Target, action string) error {
-	if target.Account.Actions == nil {
-		return nil
-	}
 	for _, granted := range target.Account.Actions {
 		if strings.EqualFold(granted, action) {
 			return nil

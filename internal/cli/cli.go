@@ -16,7 +16,7 @@ import (
 // Exit-status conventions (main maps these to process exit codes):
 // 0 success; 1 general failure; 2 usage; 3 authentication required or login
 // challenge pending; 4 remote operation failed / non-zero remote exit;
-// 5 session closed or shell context reset.
+// 5 session closed.
 
 const (
 	exitSuccess       = 0
@@ -52,11 +52,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 		json:   parsed.json,
 		quiet:  parsed.quiet,
 	}
-	if parsed.runName != "spawn" && parsed.runName != "daemon" {
+	if !parsed.skipClient {
 		env.client = rpc.NewClient(cfg)
 	}
-	switch parsed.runName {
-	case "login", "auth status", "auth logout":
+	if parsed.localAuth {
 		// Keep a pending challenge with the same owner for the whole invocation.
 		if _, err := env.client.Health(ctx); errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
 			env.localAuth, err = jms.New(cfg)

@@ -105,7 +105,7 @@ func transfer(env *cmdEnv, session, localPath string, wait duration, build func(
 	if err := env.emit(res); err != nil {
 		return err
 	}
-	return operationExit(env, res.Operation)
+	return operationExit(res.Operation)
 }
 
 type fsMkdirCmd struct {

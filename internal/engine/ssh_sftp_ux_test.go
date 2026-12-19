@@ -103,6 +103,16 @@ func TestProtocolAndActionPrechecks(t *testing.T) {
 	}
 
 	remote = &countingRemote{}
+	e = testEngineWith(t, staticGateway{target: permissionTarget(nil, nil)}, remote)
+	_, err = e.Open(t.Context(), model.OpenRequest{Asset: "asset-1"})
+	if !errors.As(err, &failure) || failure.Code != "PERMISSION_DENIED" || !strings.Contains(failure.Message, "ssh") {
+		t.Fatalf("missing permission metadata = %v, want PERMISSION_DENIED naming ssh", err)
+	}
+	if remote.terminalOpens != 0 {
+		t.Fatalf("terminal opened without permission metadata: %d", remote.terminalOpens)
+	}
+
+	remote = &countingRemote{}
 	target := permissionTarget([]string{"ssh", "sftp"}, []string{"connect"})
 	e = testEngineWith(t, staticGateway{target: target}, remote)
 	session := openTestShell(t, e, "")

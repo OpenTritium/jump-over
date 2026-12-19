@@ -109,7 +109,7 @@ func openStubSFTPFiles(t *testing.T) model.Files {
 	t.Helper()
 	host, port := startStubSFTP(t)
 	gateway := &stubGateway{connection: func(string, string) (model.Connection, error) {
-		return model.Connection{Host: host, Port: port, TokenID: "token-id", TokenValue: "tokenvalue"}, nil
+		return model.Connection{Host: host, Port: port, Username: "JMS-token-id", Password: "tokenvalue", TokenID: "token-id"}, nil
 	}}
 	factory, _ := newTestFactory(t, gateway)
 	files, err := factory.OpenFiles(t.Context(), testTarget(), "native")

@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"io"
-	"strings"
 
 	"github.com/alecthomas/kong"
 )
@@ -38,13 +37,14 @@ type rootCmd struct {
 // parsedCLI carries the selected command; Kong parsing is separate from
 // execution so tests can build command trees without running anything.
 type parsedCLI struct {
-	help     bool
-	json     bool
-	quiet    bool
-	stateDir string
-	run      func(*cmdEnv) error
-	runName  string
-	usageErr error
+	help       bool
+	json       bool
+	quiet      bool
+	stateDir   string
+	run        func(*cmdEnv) error
+	skipClient bool
+	localAuth  bool
+	usageErr   error
 }
 
 type parserExit struct{ code int }
@@ -80,70 +80,17 @@ func parseArgs(args []string, stdout, stderr io.Writer) (parsed *parsedCLI) {
 	return selectCommand(&root, ctx)
 }
 
-// selectCommand maps the active Kong command path to its Run method.
+// selectCommand wires Kong's selected command node; execution itself stays in
+// each command's Run method so the command tree is not duplicated here.
 func selectCommand(root *rootCmd, ctx *kong.Context) *parsedCLI {
 	p := &parsedCLI{json: root.JSON, stateDir: root.StateDir, quiet: root.Quiet}
-	var cmdPath []string
-	for _, seg := range ctx.Path {
-		if seg.Command != nil && seg.Command.Name != "" {
-			cmdPath = append(cmdPath, seg.Command.Name)
-		}
-	}
-	switch strings.Join(cmdPath, " ") {
-	case "login":
-		p.run, p.runName = root.Login.Run, "login"
-	case "auth status":
-		p.run, p.runName = root.Auth.Status.Run, "auth status"
-	case "auth logout":
-		p.run, p.runName = root.Auth.Logout.Run, "auth logout"
-	case "auth":
-		p.run, p.runName = authHelp, "auth"
-	case "assets":
-		p.run, p.runName = root.Assets.Run, "assets"
-	case "open":
-		p.run, p.runName = root.Open.Run, "open"
-	case "sessions":
-		p.run, p.runName = root.Sessions.Run, "sessions"
-	case "status":
-		p.run, p.runName = root.Status.Run, "status"
-	case "close":
-		p.run, p.runName = root.Close.Run, "close"
-	case "run":
-		p.run, p.runName = root.Run.Run, "run"
-	case "input":
-		p.run, p.runName = root.Input.Run, "input"
-	case "resize":
-		p.run, p.runName = root.Resize.Run, "resize"
-	case "interrupt":
-		p.run, p.runName = root.Interrupt.Run, "interrupt"
-	case "cancel":
-		p.run, p.runName = root.Cancel.Run, "cancel"
-	case "read":
-		p.run, p.runName = root.Read.Run, "read"
-	case "wait":
-		p.run, p.runName = root.Wait.Run, "wait"
-	case "watch":
-		p.run, p.runName = root.Watch.Run, "watch"
-	case "fs ls":
-		p.run, p.runName = root.Fs.List.Run, "fs ls"
-	case "fs stat":
-		p.run, p.runName = root.Fs.Stat.Run, "fs stat"
-	case "fs get":
-		p.run, p.runName = root.Fs.Get.Run, "fs get"
-	case "fs put":
-		p.run, p.runName = root.Fs.Put.Run, "fs put"
-	case "fs mkdir":
-		p.run, p.runName = root.Fs.Mkdir.Run, "fs mkdir"
-	case "fs mv":
-		p.run, p.runName = root.Fs.Move.Run, "fs mv"
-	case "fs rm":
-		p.run, p.runName = root.Fs.Remove.Run, "fs rm"
-	case "daemon":
-		p.run, p.runName = root.Daemon.Run, "daemon"
-	case "spawn":
-		p.run, p.runName = root.Spawn.Run, "spawn"
-	default:
+	node := ctx.Selected()
+	if node == nil {
 		return &parsedCLI{usageErr: fmt.Errorf("no command selected; run `jump --help`")}
 	}
+	target := node.Target.Addr().Interface()
+	_, p.skipClient = target.(interface{ noRPCClient() })
+	_, p.localAuth = target.(interface{ supportsLocalAuth() })
+	p.run = func(env *cmdEnv) error { return ctx.Run(env) }
 	return p
 }

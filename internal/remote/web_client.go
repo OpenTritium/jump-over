@@ -70,7 +70,7 @@ func kokoWebSocketURL(baseURL, endpoint string) (string, error) {
 
 // connectorURL renders the asset-specific connector endpoint.
 func (c *webClient) connectorURL(assetID string) string {
-	return fmt.Sprintf("%s/koko/elfinder/connector/%s/", c.base, assetID)
+	return c.base + elfinderConnectorPath + assetID + "/"
 }
 
 // command issues one elFinder GET command and decodes its reply.

@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"strings"
+	"context"
 
 	"github.com/OpenTritium/jump-over/internal/model"
 )
@@ -44,18 +44,18 @@ func (c *openCmd) Run(env *cmdEnv) error {
 		Columns:           c.Columns,
 		Rows:              c.Rows,
 	}
-	if req.Columns <= 0 {
-		req.Columns = 120
+	ctx := env.ctx
+	if c.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.Timeout.Duration())
+		defer cancel()
 	}
-	if req.Rows <= 0 {
-		req.Rows = 32
-	}
-	sess, err := env.OpenSession(env.ctx, req)
+	sess, err := env.OpenSession(ctx, req)
 	if err != nil {
 		return err
 	}
 	if sess.ContextReset && !env.quiet {
-		env.printf("notice: shell context was restored from a previous session; verify cwd and user before running commands")
+		env.printf("notice: shell context was reset; verify cwd and user before running commands")
 	}
 	return env.emit(sess)
 }
@@ -69,16 +69,7 @@ func (c *sessionsCmd) Run(env *cmdEnv) error {
 	if err != nil {
 		return err
 	}
-	if c.State != "" {
-		filtered := make([]model.Session, 0, len(sessions))
-		for _, s := range sessions {
-			if s.State == c.State {
-				filtered = append(filtered, s)
-			}
-		}
-		sessions = filtered
-	}
-	return env.emit(sessions)
+	return env.emit(model.FilterSessions(sessions, c.State))
 }
 
 type sessionStatusCmd struct {
@@ -136,26 +127,5 @@ func (c *cmdEnv) resolveSession(ref string) (string, error) {
 	if ref != "" && ref != "-" {
 		return ref, nil
 	}
-	sessions, err := c.Sessions(c.ctx)
-	if err != nil {
-		return "", err
-	}
-	live := make([]model.Session, 0, len(sessions))
-	for _, s := range sessions {
-		if s.State != "closed" {
-			live = append(live, s)
-		}
-	}
-	switch {
-	case len(live) == 1:
-		return live[0].ID, nil
-	case len(live) == 0:
-		return "", failure("no live session; open one with `jump open <asset>`")
-	default:
-		ids := make([]string, 0, len(live))
-		for _, s := range live {
-			ids = append(ids, s.ID)
-		}
-		return "", failure("multiple live sessions (%s); pick one explicitly or close extras", strings.Join(ids, ", "))
-	}
+	return c.OnlyLiveSession(c.ctx)
 }

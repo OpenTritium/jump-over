@@ -21,10 +21,9 @@ import (
 )
 
 const (
-	transportLabelNative = "native"
 	nativeWaitLimit      = 30 * time.Second
 	nativeDialTimeout    = 15 * time.Second
-	nativeWriteTimeout   = 20 * time.Second
+	terminalWriteTimeout = 20 * time.Second
 	expireTimeout        = 15 * time.Second
 	copyChunkSize        = 256 << 10
 )
@@ -151,7 +150,7 @@ func (f *Factory) dialSSH(ctx context.Context, target model.Target, protocol, me
 	if err != nil {
 		return nil, err
 	}
-	username, password := nativeCredentials(conn)
+	username, password := conn.Username, conn.Password
 	if username == "" || password == "" {
 		f.expireToken(conn)
 		return nil, model.Errorf("AUTH_REQUIRED", "gateway returned no native credentials for %s", method)
@@ -194,7 +193,7 @@ func (f *Factory) dialSSH(ctx context.Context, target model.Target, protocol, me
 	}
 	if out.err != nil {
 		f.expireToken(conn)
-		return nil, scrubError(out.err, password, conn.TokenValue)
+		return nil, scrubError(out.err, password)
 	}
 	// Trust-on-first-use keys are recorded once the handshake proved them,
 	// matching OpenSSH which pins the key before authentication continues.
@@ -206,19 +205,7 @@ func (f *Factory) dialSSH(ctx context.Context, target model.Target, protocol, me
 	return &sshEndpoint{client: out.client, conn: conn, expire: f.expireToken}, nil
 }
 
-// nativeCredentials prefers explicit gateway-provided credentials and falls
-// back to the verified koko token login composition.
-func nativeCredentials(conn model.Connection) (string, string) {
-	if conn.Username != "" && conn.Password != "" {
-		return conn.Username, conn.Password
-	}
-	if conn.TokenID != "" && conn.TokenValue != "" {
-		return "JMS-" + conn.TokenID, conn.TokenValue
-	}
-	return conn.Username, conn.Password
-}
-
-// scrubError keeps token values out of transport error strings.
+// scrubError keeps credentials out of transport error strings.
 func scrubError(err error, secrets ...string) error {
 	message := err.Error()
 	for _, secret := range secrets {

@@ -71,12 +71,12 @@ func retainedHistory(t *testing.T, op *model.Operation, events []model.Event) *e
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if err := db.Commit(&model.Session{ID: "s1", State: "closed"}, op, nil, ""); err != nil {
+	if err := db.Commit(store.Commit{Session: &model.Session{ID: "s1", State: "closed"}, Operation: op}); err != nil {
 		t.Fatal(err)
 	}
 	for i := range events {
 		events[i].SessionID = "s1"
-		if err := db.Commit(nil, nil, &events[i], ""); err != nil {
+		if err := db.Commit(store.Commit{Event: &events[i]}); err != nil {
 			t.Fatal(err)
 		}
 	}

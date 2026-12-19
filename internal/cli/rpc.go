@@ -52,6 +52,12 @@ func (c *cmdEnv) Sessions(ctx context.Context) ([]model.Session, error) {
 	return sessions, err
 }
 
+func (c *cmdEnv) OnlyLiveSession(ctx context.Context) (string, error) {
+	var id string
+	err := c.client.Call(ctx, "GET", "/v1/sessions/live", nil, &id)
+	return id, err
+}
+
 func (c *cmdEnv) OpenSession(ctx context.Context, req model.OpenRequest) (model.Session, error) {
 	var sess model.Session
 	err := c.client.Call(ctx, "POST", "/v1/sessions", req, &sess)

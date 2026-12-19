@@ -221,7 +221,7 @@ func (m *Manager) Connection(ctx context.Context, target model.Target, protocol,
 	if err := json.Unmarshal(body, &token); err != nil || token.ID == "" {
 		return model.Connection{}, model.Errorf("PROTOCOL_ERROR", "server did not return a connection token")
 	}
-	connection := model.Connection{BaseURL: p.data.BaseURL, TokenID: token.ID, TokenValue: token.Value, Profile: p.data.Name, Target: target, Method: method}
+	connection := model.Connection{BaseURL: p.data.BaseURL, TokenID: token.ID, Profile: p.data.Name}
 	if web {
 		for _, cookie := range p.client.Jar.Cookies(p.base) {
 			copy := *cookie
@@ -249,16 +249,17 @@ func (m *Manager) Connection(ctx context.Context, target model.Target, protocol,
 	if client.Token.ID != "" {
 		connection.TokenID = client.Token.ID
 	}
+	password := token.Value
 	if client.Token.Value != "" {
-		connection.TokenValue = client.Token.Value
-	} else if connection.TokenValue == "" {
-		connection.TokenValue = client.Value
+		password = client.Token.Value
+	} else if password == "" {
+		password = client.Value
 	}
 	connection.Host = client.Endpoint.Host
 	connection.Port = client.Endpoint.Port
 	connection.Username = "JMS-" + connection.TokenID
-	connection.Password = connection.TokenValue
-	if connection.Host == "" || connection.Port < 1 || connection.TokenValue == "" {
+	connection.Password = password
+	if connection.Host == "" || connection.Port < 1 || connection.Password == "" {
 		_ = m.expireLocked(ctx, p, token.ID)
 		return model.Connection{}, model.Errorf("PROTOCOL_ERROR", "native endpoint or credentials are incomplete")
 	}
