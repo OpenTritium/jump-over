@@ -9,8 +9,6 @@ import (
 	"image/color"
 	"image/png"
 	"math/rand/v2"
-	"net/http"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -78,9 +76,8 @@ func TestMCPInlineImagesPreserveOperation(t *testing.T) {
 	}
 	rgb := "\x1b_Ga=T,f=24,o=z,s=1,v=1;" + base64.StdEncoding.EncodeToString(compressed.Bytes()) + "\x1b\\"
 	output := "左" + kitty + "中" + iterm + "图" + sixel + rgb + "右\n"
-	client, closeClient := connectTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(model.Operation{ID: "o1", SessionID: "s1", State: "failed", ExitCode: new(17), Output: output})
-	}))
+	command := &model.Operation{ID: "o1", SessionID: "s1", State: "failed", ExitCode: new(17), Output: output}
+	client, closeClient := connectTestClient(t, completedCommand{retainedHistory(t, command, nil)})
 	defer closeClient()
 	for _, tool := range []string{"run", "read", "wait", "cancel"} {
 		t.Run(tool, func(t *testing.T) {
@@ -115,15 +112,14 @@ func TestWatchCombinesImageFragmentsAndStopsOnFilteredCompletion(t *testing.T) {
 	data := testPNG(t, 4, 4)
 	body := "\x1b]1337;File=inline=1:" + base64.StdEncoding.EncodeToString(data) + "\x1b\\"
 	parts := []string{"before" + body[:1], body[1:24], body[24 : len(body)-1], body[len(body)-1:] + "after"}
-	client, closeClient := connectTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		enc := json.NewEncoder(w)
-		for i, part := range parts {
-			_ = enc.Encode(model.Event{Sequence: uint64(i + 1), Type: "operation.output", OperationID: "o1", Text: part})
-		}
-		op := model.Operation{ID: "o1", State: "completed", Output: strings.Join(parts, "")}
-		_ = enc.Encode(model.Event{Sequence: 5, Type: "operation.completed", OperationID: "o1", Operation: &op})
-		_ = enc.Encode(model.Event{Sequence: 6, Type: "operation.output", OperationID: "other", Text: "later"})
-	}))
+	var events []model.Event
+	for _, part := range parts {
+		events = append(events, model.Event{Type: "operation.output", OperationID: "o1", Text: part})
+	}
+	op := model.Operation{ID: "o1", SessionID: "s1", State: "completed", Output: strings.Join(parts, "")}
+	events = append(events, model.Event{Type: "operation.completed", OperationID: "o1", Operation: &op},
+		model.Event{Type: "operation.output", OperationID: "other", Text: "later"})
+	client, closeClient := connectTestClient(t, retainedHistory(t, &op, events))
 	defer closeClient()
 	for _, filter := range []string{"", "operation.output"} {
 		var watch watchOut
@@ -147,26 +143,15 @@ func TestReadLatestImageBeyondFirstEventPageAndPreview(t *testing.T) {
 	data := testPNG(t, 100, 100)
 	body := "begin\x1b]1337;File=inline=1:" + base64.StdEncoding.EncodeToString(data) + "\aend"
 	preview := body[:8192] + "\n[preview truncated]\n" + body[len(body)-8192:]
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/sessions/s1/events", func(w http.ResponseWriter, r *http.Request) {
-		after, _ := strconv.Atoi(r.URL.Query().Get("after"))
-		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		page := model.EventPage{NextCursor: uint64(after)}
-		for seq := after + 1; seq <= min(304, after+limit); seq++ {
-			ev := model.Event{Sequence: uint64(seq), Type: "operation.output", OperationID: "older", Text: "old"}
-			if seq > 300 {
-				ev.OperationID = "latest"
-				ev.Text = body[(seq-301)*len(body)/4 : (seq-300)*len(body)/4]
-			}
-			page.Events = append(page.Events, ev)
-			page.NextCursor = ev.Sequence
-		}
-		_ = json.NewEncoder(w).Encode(page)
-	})
-	mux.HandleFunc("GET /v1/sessions/s1/operations/latest", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(model.Operation{ID: "latest", SessionID: "s1", State: "completed", OutputTruncated: true, Output: preview})
-	})
-	client, closeClient := connectTestClient(t, mux)
+	events := make([]model.Event, 0, 304)
+	for range 300 {
+		events = append(events, model.Event{Type: "operation.output", OperationID: "older", Text: "old"})
+	}
+	for i := range 4 {
+		events = append(events, model.Event{Type: "operation.output", OperationID: "latest", Text: body[i*len(body)/4 : (i+1)*len(body)/4]})
+	}
+	op := model.Operation{ID: "latest", SessionID: "s1", State: "completed", OutputTruncated: true, Output: preview}
+	client, closeClient := connectTestClient(t, retainedHistory(t, &op, events))
 	defer closeClient()
 	var out operationOut
 	images := callWithImages(t, client, "read", map[string]any{"session": "s1"}, &out)

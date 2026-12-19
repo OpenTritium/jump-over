@@ -213,6 +213,11 @@ func TestHostKeyTOFUAndMismatch(t *testing.T) {
 	keyPath := filepath.Join(t.TempDir(), "known_hosts")
 	store := &hostKeyStore{path: keyPath}
 
+	otherProcess := &hostKeyStore{path: keyPath}
+	firstLookup, persistLater, err := otherProcess.verifier()
+	if err != nil {
+		t.Fatal(err)
+	}
 	runCallback := func() error {
 		callback, persist, err := store.verifier()
 		if err != nil {
@@ -249,6 +254,12 @@ func TestHostKeyTOFUAndMismatch(t *testing.T) {
 		t.Fatalf("verifier: %v", err)
 	}
 	addr := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 2222}
+	if err := firstLookup("192.0.2.7:2222", addr, otherSigner.PublicKey()); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistLater(); !errors.Is(err, errHostKeyMismatch) {
+		t.Fatalf("a concurrent process accepted a conflicting first-use key: %v", err)
+	}
 	err = callback("192.0.2.7:2222", addr, otherSigner.PublicKey())
 	if err == nil {
 		t.Fatal("mismatched host key must be rejected")

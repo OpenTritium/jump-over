@@ -53,14 +53,27 @@ func (l *localFiles) List(_ context.Context, raw string) ([]model.FileInfo, erro
 	}
 	files := make([]model.FileInfo, 0, len(entries))
 	for _, entry := range entries {
-		info, err := entry.Info()
-		if err != nil {
-			return nil, err
-		}
 		full := path.Join(cleaned, entry.Name())
-		files = append(files, model.FileInfo{Name: entry.Name(), Path: full, Size: info.Size(), Mode: info.Mode().String(), Directory: info.IsDir(), ModifiedAt: info.ModTime().UTC()})
+		fullLocal := filepath.Join(local, entry.Name())
+		info, err := os.Lstat(fullLocal)
+		if err != nil {
+			return nil, localRemoteError(full, err)
+		}
+		files = append(files, fileInfoFromLocal(entry.Name(), full, info))
 	}
 	return files, nil
+}
+
+func fileInfoFromLocal(name, full string, info os.FileInfo) model.FileInfo {
+	return model.FileInfo{
+		Name:       name,
+		Path:       full,
+		Size:       info.Size(),
+		Mode:       info.Mode().String(),
+		Directory:  info.IsDir(),
+		Symlink:    info.Mode()&os.ModeSymlink != 0,
+		ModifiedAt: info.ModTime().UTC(),
+	}
 }
 
 func (l *localFiles) Stat(_ context.Context, raw string) (model.FileInfo, error) {
@@ -69,17 +82,27 @@ func (l *localFiles) Stat(_ context.Context, raw string) (model.FileInfo, error)
 	if err != nil {
 		return model.FileInfo{}, err
 	}
-	info, err := os.Stat(local)
+	info, err := os.Lstat(local)
 	if err != nil {
 		return model.FileInfo{}, localRemoteError(raw, err)
 	}
-	return model.FileInfo{Name: path.Base(cleaned), Path: cleaned, Size: info.Size(), Mode: info.Mode().String(), Directory: info.IsDir(), ModifiedAt: info.ModTime().UTC()}, nil
+	return fileInfoFromLocal(path.Base(cleaned), cleaned, info), nil
 }
 
 func (l *localFiles) Read(_ context.Context, raw string) (io.ReadCloser, error) {
 	local, err := l.resolve(raw)
 	if err != nil {
 		return nil, err
+	}
+	info, err := os.Lstat(local)
+	if err != nil {
+		return nil, localRemoteError(raw, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", raw)
+	}
+	if info.IsDir() {
+		return nil, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; download a regular file", raw)
 	}
 	file, err := os.Open(local)
 	if err != nil {
@@ -93,7 +116,10 @@ func (l *localFiles) Write(_ context.Context, raw string, source io.Reader, _ in
 	if err != nil {
 		return model.FileInfo{}, err
 	}
-	if info, statErr := os.Stat(local); statErr == nil {
+	if info, statErr := os.Lstat(local); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return model.FileInfo{}, model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", raw)
+		}
 		if info.IsDir() {
 			return model.FileInfo{}, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory", raw)
 		}
@@ -121,10 +147,16 @@ func (l *localFiles) Mkdir(_ context.Context, raw string) error {
 	if err != nil {
 		return err
 	}
-	return os.Mkdir(local, 0o755)
+	if err := os.Mkdir(local, 0o755); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return model.Errorf("ALREADY_EXISTS", "remote path %s already exists", raw)
+		}
+		return err
+	}
+	return nil
 }
 
-func (l *localFiles) Rename(_ context.Context, raw, destination string) error {
+func (l *localFiles) Rename(_ context.Context, raw, destination string, overwrite bool) error {
 	local, err := l.resolve(raw)
 	if err != nil {
 		return err
@@ -133,7 +165,27 @@ func (l *localFiles) Rename(_ context.Context, raw, destination string) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(local, target)
+	sourceInfo, err := os.Lstat(local)
+	if err != nil {
+		return localRemoteError(raw, err)
+	}
+	if sourceInfo.Mode()&os.ModeSymlink != 0 {
+		return model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", raw)
+	}
+	if targetInfo, statErr := os.Lstat(target); statErr == nil {
+		if targetInfo.Mode()&os.ModeSymlink != 0 {
+			return model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", destination)
+		}
+		if !overwrite {
+			return model.Errorf("ALREADY_EXISTS", "rename destination %s exists; set overwrite=true to replace it", destination)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
+	if err := os.Rename(local, target); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (l *localFiles) Remove(_ context.Context, raw string, recursive bool) error {
@@ -141,13 +193,16 @@ func (l *localFiles) Remove(_ context.Context, raw string, recursive bool) error
 	if err != nil {
 		return err
 	}
-	info, err := os.Stat(local)
+	info, err := os.Lstat(local)
 	if err != nil {
 		return localRemoteError(raw, err)
 	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", raw)
+	}
 	if info.IsDir() {
 		if !recursive {
-			return model.Errorf("CONFIRM_REQUIRED", "remote path %s is a directory; set recursive=true", raw)
+			return model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; set recursive=true to delete it and its contents", raw)
 		}
 		return os.RemoveAll(local)
 	}
@@ -312,6 +367,106 @@ func TestDirectoryTransferGuards(t *testing.T) {
 	}
 }
 
+func TestUploadRejectsLocalSymlinksBeforeCreatingRemoteState(t *testing.T) {
+	e, files := filesTestEngine(t)
+	session := openTestShell(t, e, "")
+
+	source := t.TempDir()
+	writeFile(t, filepath.Join(source, "real.txt"), "real")
+	if err := os.Symlink("real.txt", filepath.Join(source, "leak")); err != nil {
+		t.Fatal(err)
+	}
+	operation := transferOperation(t, e, session.ID, model.FileRequest{Action: "put", Path: "/tree", LocalPath: source, Recursive: true, WaitMS: 3000})
+	requireTransferFailure(t, operation, "INVALID_ARGUMENT")
+	if _, err := files.Stat(t.Context(), "/tree"); err == nil || model.PublicError(err).Code != "NOT_FOUND" {
+		t.Fatalf("rejected recursive upload created remote state: %v", err)
+	}
+
+	singleDir := t.TempDir()
+	writeFile(t, filepath.Join(singleDir, "target.txt"), "target")
+	link := filepath.Join(singleDir, "link.txt")
+	if err := os.Symlink("target.txt", link); err != nil {
+		t.Fatal(err)
+	}
+	operation = transferOperation(t, e, session.ID, model.FileRequest{Action: "put", Path: "/single", LocalPath: link, WaitMS: 3000})
+	requireTransferFailure(t, operation, "INVALID_ARGUMENT")
+	if _, err := files.Stat(t.Context(), "/single"); err == nil || model.PublicError(err).Code != "NOT_FOUND" {
+		t.Fatalf("rejected single upload created remote state: %v", err)
+	}
+}
+
+func TestRemoteSymlinksAreRejectedForGet(t *testing.T) {
+	e, files := filesTestEngine(t)
+	session := openTestShell(t, e, "")
+	dest := filepath.Join(files.root, "dest")
+	writeFile(t, filepath.Join(dest, "a.txt"), "alpha")
+	if err := os.Symlink("a.txt", filepath.Join(dest, "leak")); err != nil {
+		t.Fatal(err)
+	}
+
+	out := filepath.Join(t.TempDir(), "out")
+	operation := transferOperation(t, e, session.ID, model.FileRequest{Action: "get", Path: "/dest", LocalPath: out, Recursive: true, WaitMS: 3000})
+	requireTransferFailure(t, operation, "INVALID_ARGUMENT")
+	if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected recursive download created local state: %v", err)
+	}
+	single := filepath.Join(t.TempDir(), "leak")
+	operation = transferOperation(t, e, session.ID, model.FileRequest{Action: "get", Path: "/dest/leak", LocalPath: single, WaitMS: 3000})
+	requireTransferFailure(t, operation, "INVALID_ARGUMENT")
+	if _, err := os.Lstat(single); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected single symlink download created local file: %v", err)
+	}
+}
+
+func TestMoveOverwriteHonorsFlagAndMessage(t *testing.T) {
+	e, files := filesTestEngine(t)
+	session := openTestShell(t, e, "")
+	writeFile(t, filepath.Join(files.root, "source.txt"), "new")
+	writeFile(t, filepath.Join(files.root, "target.txt"), "old")
+
+	_, err := e.Files(t.Context(), session.ID, model.FileRequest{Action: "mv", Path: "/source.txt", Destination: "/target.txt"})
+	if err == nil || model.PublicError(err).Code != "ALREADY_EXISTS" || !strings.Contains(model.PublicError(err).Message, "overwrite=true") {
+		t.Fatalf("rename collision error = %v, want ALREADY_EXISTS with overwrite guidance", err)
+	}
+	if _, err := e.Files(t.Context(), session.ID, model.FileRequest{Action: "mv", Path: "/source.txt", Destination: "/target.txt", Overwrite: true}); err != nil {
+		t.Fatalf("overwrite rename failed: %v", err)
+	}
+	reader, err := files.Read(t.Context(), "/target.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(reader)
+	_ = reader.Close()
+	if err != nil || string(data) != "new" {
+		t.Fatalf("renamed content = %q, err=%v", data, err)
+	}
+	if _, err := files.Stat(t.Context(), "/source.txt"); err == nil || model.PublicError(err).Code != "NOT_FOUND" {
+		t.Fatalf("source survived rename: %v", err)
+	}
+}
+
+func TestDirectoryRemoveAndMkdirErrorSemantics(t *testing.T) {
+	e, files := filesTestEngine(t)
+	session := openTestShell(t, e, "")
+	if _, err := e.Files(t.Context(), session.ID, model.FileRequest{Action: "mkdir", Path: "/dir"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Files(t.Context(), session.ID, model.FileRequest{Action: "mkdir", Path: "/dir"}); err == nil || model.PublicError(err).Code != "ALREADY_EXISTS" {
+		t.Fatalf("duplicate mkdir error = %v, want ALREADY_EXISTS", err)
+	}
+	_, err := e.Files(t.Context(), session.ID, model.FileRequest{Action: "rm", Path: "/dir", Confirm: true})
+	var failure *model.Error
+	if !errors.As(err, &failure) || failure.Code != "INVALID_ARGUMENT" || !strings.Contains(failure.Message, "recursive=true") {
+		t.Fatalf("directory rm without recursive error = %v, want INVALID_ARGUMENT with recursive guidance", err)
+	}
+	if _, err := e.Files(t.Context(), session.ID, model.FileRequest{Action: "rm", Path: "/dir", Confirm: true, Recursive: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := files.Stat(t.Context(), "/dir"); err == nil || model.PublicError(err).Code != "NOT_FOUND" {
+		t.Fatalf("directory survived recursive delete: %v", err)
+	}
+}
+
 func TestRecursiveDownloadRejectsUnsafeRemoteNames(t *testing.T) {
 	e, files := filesTestEngine(t)
 	session := openTestShell(t, e, "")
@@ -358,8 +513,8 @@ func (u *unsafeNames) Write(ctx context.Context, raw string, source io.Reader, s
 
 func (u *unsafeNames) Mkdir(ctx context.Context, raw string) error { return u.files.Mkdir(ctx, raw) }
 
-func (u *unsafeNames) Rename(ctx context.Context, raw, destination string) error {
-	return u.files.Rename(ctx, raw, destination)
+func (u *unsafeNames) Rename(ctx context.Context, raw, destination string, overwrite bool) error {
+	return u.files.Rename(ctx, raw, destination, overwrite)
 }
 
 func (u *unsafeNames) Remove(ctx context.Context, raw string, recursive bool) error {

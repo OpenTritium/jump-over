@@ -58,13 +58,21 @@ func dialKoKo(ctx context.Context, conn model.Connection, rawURL string) (*webso
 	ws, response, err := websocket.Dial(dialCtx, rawURL, &websocket.DialOptions{
 		HTTPHeader:   header,
 		Subprotocols: []string{kokoSubprotocol},
-		HTTPClient:   &http.Client{Timeout: 0},
+		HTTPClient: &http.Client{
+			Timeout: 0,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	})
 	if response != nil && response.Body != nil {
 		_ = response.Body.Close()
 	}
 	if err != nil {
-		return nil, fmt.Errorf("open KoKo websocket: %w", err)
+		if response != nil {
+			return nil, model.Errorf("NATIVE_UNAVAILABLE", "open KoKo websocket: server returned HTTP %d instead of WebSocket 101; check the KoKo endpoint/version and login session", response.StatusCode)
+		}
+		return nil, model.Errorf("NATIVE_UNAVAILABLE", "open KoKo websocket: %s", err)
 	}
 	return ws, nil
 }

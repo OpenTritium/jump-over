@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/pkg/sftp"
@@ -25,6 +26,7 @@ type nativeTerminal struct {
 	sink     *io.PipeWriter
 	once     sync.Once
 	mu       sync.Mutex
+	writeMu  sync.Mutex
 	closed   bool
 }
 
@@ -91,6 +93,8 @@ func (t *nativeTerminal) Read(data []byte) (int, error) {
 
 // Write sends bytes to the shell stdin without interleaving partial writes.
 func (t *nativeTerminal) Write(p []byte) (int, error) {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
 	t.mu.Lock()
 	closed := t.closed
 	t.mu.Unlock()
@@ -181,10 +185,92 @@ func (f *Factory) openNativeFiles(ctx context.Context, target model.Target) (mod
 
 func (n *nativeFiles) Transport() string { return n.transport }
 
+func symlinkNotAllowed(path string) error {
+	return model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", path)
+}
+
+// symlinkAt detects a symlink with ReadLink as well as Lstat. Some SFTP
+// servers (including JumpServer's gateway) report target metadata for Lstat
+// and directory listings, but still return the link target from ReadLink.
+func (n *nativeFiles) symlinkAt(path string) (bool, error) {
+	_, err := n.client.ReadLink(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	var status *sftp.StatusError
+	if errors.As(err, &status) {
+		switch status.FxCode() {
+		case sftp.ErrSSHFxBadMessage, sftp.ErrSSHFxFailure, sftp.ErrSSHFxNoSuchFile, sftp.ErrSSHFxOpUnsupported:
+			return false, nil
+		default:
+			return false, convertSFTPError("readlink", path, err)
+		}
+	}
+	// A ReadLink failure on a non-link is expected on some servers; transport
+	// failures without a status code are handled by the operation that follows.
+	return false, nil
+}
+
+func (n *nativeFiles) pathIsSymlink(path string, info os.FileInfo) (bool, error) {
+	if info.Mode()&os.ModeSymlink != 0 {
+		return true, nil
+	}
+	return n.symlinkAt(path)
+}
+
+func symlinkFileInfo(entry model.FileInfo) model.FileInfo {
+	if entry.Symlink {
+		return entry
+	}
+	entry.Symlink = true
+	entry.Directory = false
+	if len(entry.Mode) > 0 && entry.Mode[0] != 'L' && entry.Mode[0] != 'l' {
+		entry.Mode = "L" + entry.Mode[1:]
+	}
+	return entry
+}
+
+// checkNoSymlinkComponents rejects any symlink in the path prefix. Lstat and
+// ReadLink are both checked because some servers follow links in Lstat.
+func (n *nativeFiles) checkNoSymlinkComponents(cleaned string, includeFinal bool) error {
+	if cleaned == "/" {
+		return nil
+	}
+	parts := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
+	prefix := ""
+	for index, part := range parts {
+		prefix += "/" + part
+		if index == len(parts)-1 && !includeFinal {
+			break
+		}
+		info, err := n.client.Lstat(prefix)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return convertSFTPError("stat", prefix, err)
+		}
+		symlink, err := n.pathIsSymlink(prefix, info)
+		if err != nil {
+			return err
+		}
+		if symlink {
+			return symlinkNotAllowed(prefix)
+		}
+	}
+	return nil
+}
+
 // List returns entries of a directory inside the SFTP virtual root.
 func (n *nativeFiles) List(ctx context.Context, raw string) ([]model.FileInfo, error) {
 	cleaned, err := cleanRemotePath(raw)
 	if err != nil {
+		return nil, err
+	}
+	if err := n.checkNoSymlinkComponents(cleaned, true); err != nil {
 		return nil, err
 	}
 	entries, err := n.client.ReadDirContext(ctx, cleaned)
@@ -193,23 +279,57 @@ func (n *nativeFiles) List(ctx context.Context, raw string) ([]model.FileInfo, e
 	}
 	files := make([]model.FileInfo, 0, len(entries))
 	for _, entry := range entries {
-		files = append(files, fileInfoFromEntry(entry.Name(), remoteJoin(cleaned, entry.Name()), entry))
+		fullPath := remoteJoin(cleaned, entry.Name())
+		info, statErr := n.client.Lstat(fullPath)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				info = entry
+			} else {
+				return nil, convertSFTPError("stat", fullPath, statErr)
+			}
+		}
+		file := fileInfoFromEntry(entry.Name(), fullPath, info)
+		symlink, linkErr := n.pathIsSymlink(fullPath, info)
+		if linkErr != nil {
+			return nil, linkErr
+		}
+		if symlink {
+			file = symlinkFileInfo(file)
+		}
+		files = append(files, file)
 	}
 	return files, nil
 }
 
-// Stat resolves one path to its metadata.
+// Stat resolves one path's metadata without following a final symlink.
 func (n *nativeFiles) Stat(ctx context.Context, raw string) (model.FileInfo, error) {
 	cleaned, err := cleanRemotePath(raw)
 	if err != nil {
 		return model.FileInfo{}, err
 	}
-	info, err := n.client.Stat(cleaned)
+	if err := n.checkNoSymlinkComponents(cleaned, false); err != nil {
+		return model.FileInfo{}, err
+	}
+	var info os.FileInfo
+	if cleaned == "/" {
+		info, err = n.client.Stat(cleaned)
+	} else {
+		info, err = n.client.Lstat(cleaned)
+	}
 	if err != nil {
 		return model.FileInfo{}, convertSFTPError("stat", cleaned, err)
 	}
-	name := remoteBaseName(cleaned)
-	return fileInfoFromEntry(name, cleaned, info), nil
+	file := fileInfoFromEntry(remoteBaseName(cleaned), cleaned, info)
+	if cleaned != "/" {
+		symlink, linkErr := n.pathIsSymlink(cleaned, info)
+		if linkErr != nil {
+			return model.FileInfo{}, linkErr
+		}
+		if symlink {
+			file = symlinkFileInfo(file)
+		}
+	}
+	return file, nil
 }
 
 // Read opens a remote file for streaming. Closing the reader releases the
@@ -219,9 +339,15 @@ func (n *nativeFiles) Read(ctx context.Context, raw string) (io.ReadCloser, erro
 	if err != nil {
 		return nil, err
 	}
-	info, err := n.client.Stat(cleaned)
+	if err := n.checkNoSymlinkComponents(cleaned, true); err != nil {
+		return nil, err
+	}
+	info, err := n.client.Lstat(cleaned)
 	if err != nil {
 		return nil, convertSFTPError("stat", cleaned, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, symlinkNotAllowed(cleaned)
 	}
 	if info.IsDir() {
 		return nil, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; download a regular file", cleaned)
@@ -235,6 +361,7 @@ func (n *nativeFiles) Read(ctx context.Context, raw string) (io.ReadCloser, erro
 
 // Write streams bytes into a remote file. overwrite=false never replaces an
 // existing path; overwrite=true truncates and rewrites the destination.
+// Symlinks in the path are rejected instead of followed.
 func (n *nativeFiles) Write(ctx context.Context, raw string, source io.Reader, size int64, overwrite bool) (model.FileInfo, error) {
 	cleaned, err := cleanRemotePath(raw)
 	if err != nil {
@@ -243,13 +370,35 @@ func (n *nativeFiles) Write(ctx context.Context, raw string, source io.Reader, s
 	if cleaned == "/" {
 		return model.FileInfo{}, model.Errorf("INVALID_ARGUMENT", "remote file path is required")
 	}
-	info, statErr := n.client.Stat(cleaned)
+	if err := n.checkNoSymlinkComponents(cleaned, false); err != nil {
+		return model.FileInfo{}, err
+	}
+	// Check ReadLink before Lstat so a broken symlink cannot be mistaken for
+	// a missing destination and followed by O_CREATE.
+	symlink, linkErr := n.symlinkAt(cleaned)
+	if linkErr != nil {
+		return model.FileInfo{}, linkErr
+	}
+	if symlink {
+		return model.FileInfo{}, symlinkNotAllowed(cleaned)
+	}
+	info, statErr := n.client.Lstat(cleaned)
 	switch {
-	case statErr == nil && info.IsDir():
-		return model.FileInfo{}, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; choose a file path", cleaned)
-	case statErr == nil && !overwrite:
-		return model.FileInfo{}, model.Errorf("ALREADY_EXISTS", "remote path %s exists; set overwrite=true to replace it", cleaned)
-	case !errors.Is(statErr, os.ErrNotExist) && statErr != nil:
+	case statErr == nil:
+		symlink, linkErr := n.pathIsSymlink(cleaned, info)
+		if linkErr != nil {
+			return model.FileInfo{}, linkErr
+		}
+		if symlink {
+			return model.FileInfo{}, symlinkNotAllowed(cleaned)
+		}
+		if info.IsDir() {
+			return model.FileInfo{}, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; choose a file path", cleaned)
+		}
+		if !overwrite {
+			return model.FileInfo{}, model.Errorf("ALREADY_EXISTS", "remote path %s exists; set overwrite=true to replace it", cleaned)
+		}
+	case !errors.Is(statErr, os.ErrNotExist):
 		return model.FileInfo{}, convertSFTPError("stat", cleaned, statErr)
 	}
 	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
@@ -272,7 +421,7 @@ func (n *nativeFiles) Write(ctx context.Context, raw string, source io.Reader, s
 		_ = n.client.Remove(cleaned)
 		return model.FileInfo{}, fmt.Errorf("upload %s: transferred %d of %d bytes", cleaned, written, size)
 	}
-	info, err = n.client.Stat(cleaned)
+	info, err = n.client.Lstat(cleaned)
 	if err != nil {
 		return model.FileInfo{}, convertSFTPError("stat", cleaned, err)
 	}
@@ -286,7 +435,22 @@ func (n *nativeFiles) Mkdir(ctx context.Context, raw string) error {
 		return err
 	}
 	if cleaned == "/" {
-		return model.Errorf("INVALID_ARGUMENT", "remote root directory already exists")
+		return model.Errorf("ALREADY_EXISTS", "remote root directory already exists")
+	}
+	if err := n.checkNoSymlinkComponents(cleaned, false); err != nil {
+		return err
+	}
+	if symlink, linkErr := n.symlinkAt(cleaned); linkErr != nil {
+		return linkErr
+	} else if symlink {
+		return model.Errorf("ALREADY_EXISTS", "remote path %s already exists", cleaned)
+	}
+	_, statErr := n.client.Lstat(cleaned)
+	switch {
+	case statErr == nil:
+		return model.Errorf("ALREADY_EXISTS", "remote path %s already exists", cleaned)
+	case !errors.Is(statErr, os.ErrNotExist):
+		return convertSFTPError("stat", cleaned, statErr)
 	}
 	if err := n.client.Mkdir(cleaned); err != nil {
 		return convertSFTPError("mkdir", cleaned, err)
@@ -295,9 +459,10 @@ func (n *nativeFiles) Mkdir(ctx context.Context, raw string) error {
 }
 
 // Rename moves one path. Without overwrite the destination must not exist;
-// with overwrite the server's POSIX rename extension replaces atomically and
-// the capability is advertised honestly instead of emulated.
-func (n *nativeFiles) Rename(ctx context.Context, raw, destination string) error {
+// with overwrite the server's POSIX rename extension replaces atomically.
+// Servers without that extension get an explicit error instead of a
+// destructive remove-then-rename fallback.
+func (n *nativeFiles) Rename(ctx context.Context, raw, destination string, overwrite bool) error {
 	source, err := cleanRemotePath(raw)
 	if err != nil {
 		return err
@@ -312,18 +477,41 @@ func (n *nativeFiles) Rename(ctx context.Context, raw, destination string) error
 	if source == target {
 		return nil
 	}
-	_, statErr := n.client.Stat(target)
-	if statErr == nil {
-		return model.Errorf("ALREADY_EXISTS", "rename destination %s exists; remove it first or overwrite explicitly", target)
+	if err := n.checkNoSymlinkComponents(source, false); err != nil {
+		return err
 	}
-	if !errors.Is(statErr, os.ErrNotExist) {
-		return convertSFTPError("stat", target, statErr)
+	sourceInfo, err := n.client.Lstat(source)
+	if err != nil {
+		return convertSFTPError("stat", source, err)
 	}
-	if _, supported := n.client.HasExtension("posix-rename@openssh.com"); supported {
+	if symlink, linkErr := n.pathIsSymlink(source, sourceInfo); linkErr != nil {
+		return linkErr
+	} else if symlink {
+		return symlinkNotAllowed(source)
+	}
+	if err := n.checkNoSymlinkComponents(target, false); err != nil {
+		return err
+	}
+	targetInfo, statErr := n.client.Lstat(target)
+	switch {
+	case statErr == nil:
+		if symlink, linkErr := n.pathIsSymlink(target, targetInfo); linkErr != nil {
+			return linkErr
+		} else if symlink {
+			return symlinkNotAllowed(target)
+		}
+		if !overwrite {
+			return model.Errorf("ALREADY_EXISTS", "rename destination %s exists; set overwrite=true to replace it", target)
+		}
+		if _, supported := n.client.HasExtension("posix-rename@openssh.com"); !supported {
+			return model.Errorf("NATIVE_UNAVAILABLE", "SFTP server does not support atomic rename overwrite (posix-rename); remove destination explicitly first")
+		}
 		if err := n.client.PosixRename(source, target); err != nil {
-			return convertSFTPError("rename", source, err)
+			return model.Errorf("NATIVE_UNAVAILABLE", "rename destination %s exists and the SFTP server rejected atomic overwrite; remove it explicitly first", target)
 		}
 		return nil
+	case !errors.Is(statErr, os.ErrNotExist):
+		return convertSFTPError("stat", target, statErr)
 	}
 	if err := n.client.Rename(source, target); err != nil {
 		return convertSFTPError("rename", source, err)
@@ -331,7 +519,8 @@ func (n *nativeFiles) Rename(ctx context.Context, raw, destination string) error
 	return nil
 }
 
-// Remove deletes a file or, with recursive=true, a directory subtree.
+// Remove deletes a file or, with recursive=true, a directory subtree. It
+// refuses to follow symlinks and validates the tree before deleting anything.
 func (n *nativeFiles) Remove(ctx context.Context, raw string, recursive bool) error {
 	cleaned, err := cleanRemotePath(raw)
 	if err != nil {
@@ -340,9 +529,22 @@ func (n *nativeFiles) Remove(ctx context.Context, raw string, recursive bool) er
 	if cleaned == "/" {
 		return model.Errorf("INVALID_ARGUMENT", "the remote root cannot be deleted")
 	}
-	info, err := n.client.Stat(cleaned)
+	if err := n.checkNoSymlinkComponents(cleaned, false); err != nil {
+		return err
+	}
+	if symlink, linkErr := n.symlinkAt(cleaned); linkErr != nil {
+		return linkErr
+	} else if symlink {
+		return symlinkNotAllowed(cleaned)
+	}
+	info, err := n.client.Lstat(cleaned)
 	if err != nil {
 		return convertSFTPError("stat", cleaned, err)
+	}
+	if symlink, linkErr := n.pathIsSymlink(cleaned, info); linkErr != nil {
+		return linkErr
+	} else if symlink {
+		return symlinkNotAllowed(cleaned)
 	}
 	if !info.IsDir() {
 		if err := n.client.Remove(cleaned); err != nil {
@@ -351,9 +553,72 @@ func (n *nativeFiles) Remove(ctx context.Context, raw string, recursive bool) er
 		return nil
 	}
 	if !recursive {
-		return model.Errorf("CONFIRM_REQUIRED", "remote path %s is a directory; set recursive=true to delete its contents", cleaned)
+		return model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; set recursive=true to delete it and its contents", cleaned)
 	}
-	if err := n.client.RemoveAll(cleaned); err != nil {
+	if err := n.validateRemovableTree(ctx, cleaned); err != nil {
+		return err
+	}
+	return n.removeTree(ctx, cleaned)
+}
+
+func (n *nativeFiles) validateRemovableTree(ctx context.Context, cleaned string) error {
+	info, err := n.client.Lstat(cleaned)
+	if err != nil {
+		return convertSFTPError("stat", cleaned, err)
+	}
+	if symlink, linkErr := n.pathIsSymlink(cleaned, info); linkErr != nil {
+		return linkErr
+	} else if symlink {
+		return symlinkNotAllowed(cleaned)
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	entries, err := n.client.ReadDirContext(ctx, cleaned)
+	if err != nil {
+		return convertSFTPError("list", cleaned, err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+			return model.Errorf("PROTOCOL_ERROR", "remote listing returned an unsafe entry name %q", name)
+		}
+		if err := n.validateRemovableTree(ctx, remoteJoin(cleaned, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (n *nativeFiles) removeTree(ctx context.Context, cleaned string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	info, err := n.client.Lstat(cleaned)
+	if err != nil {
+		return convertSFTPError("stat", cleaned, err)
+	}
+	if symlink, linkErr := n.pathIsSymlink(cleaned, info); linkErr != nil {
+		return linkErr
+	} else if symlink {
+		return symlinkNotAllowed(cleaned)
+	}
+	if !info.IsDir() {
+		if err := n.client.Remove(cleaned); err != nil {
+			return convertSFTPError("remove", cleaned, err)
+		}
+		return nil
+	}
+	entries, err := n.client.ReadDirContext(ctx, cleaned)
+	if err != nil {
+		return convertSFTPError("list", cleaned, err)
+	}
+	for _, entry := range entries {
+		if err := n.removeTree(ctx, remoteJoin(cleaned, entry.Name())); err != nil {
+			return err
+		}
+	}
+	if err := n.client.RemoveDirectory(cleaned); err != nil {
 		return convertSFTPError("remove", cleaned, err)
 	}
 	return nil
@@ -424,6 +689,9 @@ func convertSFTPError(op, path string, err error) error {
 	if errors.Is(err, os.ErrNotExist) {
 		return model.Errorf("NOT_FOUND", "remote path %s does not exist", path)
 	}
+	if errors.Is(err, os.ErrExist) {
+		return model.Errorf("ALREADY_EXISTS", "remote path %s already exists", path)
+	}
 	var status *sftp.StatusError
 	if errors.As(err, &status) {
 		switch status.FxCode() {
@@ -451,6 +719,7 @@ func fileInfoFromEntry(name, fullPath string, info os.FileInfo) model.FileInfo {
 		Size:       info.Size(),
 		Mode:       info.Mode().String(),
 		Directory:  info.IsDir(),
+		Symlink:    info.Mode()&os.ModeSymlink != 0,
 		ModifiedAt: info.ModTime().UTC(),
 	}
 	return entry

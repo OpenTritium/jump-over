@@ -47,19 +47,24 @@ func cookieHeader(cookies []*http.Cookie) string {
 	return builder.String()
 }
 
-// kokoWebSocketURL converts the HTTP base URL into a websocket URL.
-func kokoWebSocketURL(baseURL, query string) (string, error) {
+// kokoWebSocketURL joins the HTTP base URL with a KoKo endpoint path and query.
+func kokoWebSocketURL(baseURL, endpoint string) (string, error) {
 	parsed, err := url.Parse(strings.TrimSuffix(baseURL, "/"))
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return "", model.Errorf("INVALID_ARGUMENT", "gateway returned an invalid base URL")
+	}
+	ref, err := url.Parse(endpoint)
+	if err != nil || ref.IsAbs() || ref.Host != "" || !strings.HasPrefix(ref.Path, "/") {
+		return "", model.Errorf("INVALID_ARGUMENT", "KoKo endpoint must be an absolute path")
 	}
 	scheme := "ws"
 	if parsed.Scheme == "https" {
 		scheme = "wss"
 	}
 	parsed.Scheme = scheme
-	parsed.RawQuery = strings.TrimPrefix(query, "?")
-	parsed.Path = strings.TrimSuffix(parsed.Path, "/")
+	parsed.Path = strings.TrimSuffix(parsed.Path, "/") + ref.Path
+	parsed.RawQuery = ref.RawQuery
+	parsed.Fragment = ""
 	return parsed.String(), nil
 }
 

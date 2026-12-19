@@ -12,8 +12,7 @@ import (
 )
 
 func main() {
-	// Signal context: Ctrl-C and SIGTERM cancel in-flight CLI work. Daemon
-	// and MCP serve commands own their shutdown semantics on top of this.
+	// SIGINT and SIGTERM close connections owned by this process.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	status, err := cli.Run(ctx, os.Args[1:], os.Stdout, os.Stderr)

@@ -2,67 +2,91 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"syscall"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/OpenTritium/jump-over/internal/config"
 	"github.com/OpenTritium/jump-over/internal/engine"
 	"github.com/OpenTritium/jump-over/internal/jms"
+	"github.com/OpenTritium/jump-over/internal/mcpserve"
 	"github.com/OpenTritium/jump-over/internal/model"
 	"github.com/OpenTritium/jump-over/internal/remote"
-	"github.com/OpenTritium/jump-over/internal/rpc"
 	"github.com/OpenTritium/jump-over/internal/store"
 )
 
-func Run(ctx context.Context, cfg config.Config) error {
+// Spawn owns one host's shell connections until the stdio connection ends.
+func Spawn(ctx context.Context, cfg config.Config) error {
+	cfg.Database = filepath.Join(cfg.RuntimeDir, "spawn-"+rand.Text()+".db")
+	database, err := store.Open(cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = database.Close() }()
+	// The open database remains usable on Unix, even if the host kills us
+	// without giving the process an opportunity to clean up.
+	if err := os.Remove(cfg.Database); err != nil {
+		return fmt.Errorf("unlink private spawn database: %w", err)
+	}
+	return serve(ctx, cfg, database, jms.NewReader(cfg), func(ctx context.Context, s *server) error {
+		return mcpserve.NewServer(s.engine, s.gateway, mcpserve.SpawnLifetime).Run(ctx, &mcp.StdioTransport{})
+	})
+}
+
+// Run holds the persistent state and serves both clients directly.
+func Run(ctx context.Context, cfg config.Config, address, tokenFile string) error {
 	if err := cfg.Prepare(); err != nil {
 		return err
 	}
 	lock, err := os.OpenFile(filepath.Join(cfg.RuntimeDir, "startup.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return fmt.Errorf("open daemon startup lock: %w", err)
+		return fmt.Errorf("open daemon lock: %w", err)
 	}
 	defer func() { _ = lock.Close() }()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("lock daemon startup: %w", err)
-	}
-	locked := true
-	defer func() {
-		if locked {
-			_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return model.Errorf("DAEMON_ALREADY_RUNNING", "daemon is already running at %s", cfg.Socket)
 		}
-	}()
-	probeContext, cancelProbe := context.WithTimeout(ctx, time.Second)
-	_, existingErr := rpc.NewClient(cfg).Health(probeContext)
-	cancelProbe()
-	if existingErr == nil {
-		if os.Getenv("JUMPOVER_READY_FD") != "" {
-			return notifyReady()
-		}
-		return model.Errorf("DAEMON_ALREADY_RUNNING", "daemon is already running at %s", cfg.Socket)
+		return fmt.Errorf("lock daemon: %w", err)
 	}
 	database, err := store.Open(cfg)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err := database.Close(); err != nil {
-			slog.Error("close state database", "error", err)
-		}
-	}()
+	defer func() { _ = database.Close() }()
 	gateway, err := jms.New(cfg)
 	if err != nil {
 		return err
 	}
+	return serve(ctx, cfg, database, gateway, func(ctx context.Context, s *server) error {
+		mcpServer := mcpserve.NewServer(s.engine, s.gateway, mcpserve.DaemonLifetime)
+		network, handler, err := mcpserve.Listen(ctx, mcpServer, address, tokenFile, cfg.Dir)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = network.Close() }()
+		local, err := listen(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = local.Close() }()
+		return s.serveHTTP(ctx, local, network, handler)
+	})
+}
+
+// serve keeps the engine alive for the entire transport lifetime. All session
+// workers must finish before the caller closes the database.
+func serve(ctx context.Context, cfg config.Config, database *store.Store, gateway *jms.Manager, run func(context.Context, *server) error) error {
+	defer gateway.Close()
 	transports, err := remote.New(cfg, gateway)
 	if err != nil {
 		return err
@@ -73,27 +97,6 @@ func Run(ctx context.Context, cfg config.Config) error {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err := executor.Close(); err != nil {
-			slog.Error("close remote sessions", "error", err)
-		}
-	}()
-	// The systemd socket unit owns the socket path when activated; the
-	// daemon must not unlink it then.
-	listener, activated, err := listen(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = listener.Close() }()
-	if !activated {
-		if err := os.Chmod(cfg.Socket, 0o600); err != nil {
-			return fmt.Errorf("protect daemon socket: %w", err)
-		}
-	}
-	handler := &server{engine: executor, gateway: gateway}
-	httpServer := &http.Server{Handler: handler.routes(), ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 16 << 10, BaseContext: func(net.Listener) context.Context { return lifetime }}
-	serveResult := make(chan error, 1)
-	go func() { serveResult <- httpServer.Serve(listener) }()
 	maintenanceDone := make(chan struct{})
 	go func() {
 		defer close(maintenanceDone)
@@ -103,90 +106,56 @@ func Run(ctx context.Context, cfg config.Config) error {
 			}
 		})
 	}()
-	defer func() { cancel(); <-maintenanceDone }()
-	if err := notifyReady(); err != nil {
-		_ = httpServer.Close()
-		return err
-	}
-	if err := sdNotify("READY=1"); err != nil {
-		_ = httpServer.Close()
-		return fmt.Errorf("notify service manager: %w", err)
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
-		_ = httpServer.Close()
-		return fmt.Errorf("release daemon startup lock: %w", err)
-	}
-	locked = false
-	slog.Info("daemon ready", "socket", cfg.Socket, "version", model.Version)
-	select {
-	case <-ctx.Done():
-		cancel()
-		// Cancel watch handlers before graceful shutdown; remote work is closed by
-		// Engine.Close, not by individual HTTP request contexts.
-		shutdownContext, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer shutdownCancel()
-		if err := httpServer.Shutdown(shutdownContext); err != nil {
-			_ = httpServer.Close()
-			return err
-		}
-		return nil
-	case err := <-serveResult:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
-	}
+	err = run(lifetime, &server{engine: executor, gateway: gateway})
+	cancel()
+	<-maintenanceDone
+	return errors.Join(err, executor.Close())
 }
 
-// notifyReady reports readiness over the auto-spawn readiness pipe when set.
-func notifyReady() error {
-	value := os.Getenv("JUMPOVER_READY_FD")
-	if value == "" {
-		return nil
+func listen(ctx context.Context, cfg config.Config) (net.Listener, error) {
+	// The process lock excludes another daemon while replacing a stale socket.
+	if err := os.Remove(cfg.Socket); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("remove stale daemon socket: %w", err)
 	}
-	fd, err := strconv.ParseUint(value, 10, 32)
-	if err != nil || fd < 3 {
-		return model.Errorf("INVALID_ARGUMENT", "invalid readiness file descriptor")
-	}
-	file := os.NewFile(uintptr(fd), "daemon-readiness")
-	defer func() { _ = file.Close() }()
-	_, err = io.WriteString(file, "ready\n")
-	return err
-}
-
-// listen returns the socket-activated listener when the service manager
-// passed one (LISTEN_FDS), otherwise binds the configured socket path.
-func listen(ctx context.Context, cfg config.Config) (net.Listener, bool, error) {
-	pid, err := strconv.ParseUint(os.Getenv("LISTEN_PID"), 10, 0)
-	if err != nil || pid != uint64(os.Getpid()) {
-		if err := os.Remove(cfg.Socket); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, false, fmt.Errorf("remove stale daemon socket: %w", err)
-		}
-		var listenConfig net.ListenConfig
-		listener, err := listenConfig.Listen(ctx, "unix", cfg.Socket)
-		if err != nil {
-			return nil, false, fmt.Errorf("listen on daemon socket: %w", err)
-		}
-		return listener, false, nil
-	}
-	fds, err := strconv.ParseUint(os.Getenv("LISTEN_FDS"), 10, 0)
-	if err != nil || fds < 1 {
-		return nil, false, model.Errorf("INVALID_ARGUMENT", "socket activation without a listening descriptor")
-	}
-	// Consume the descriptors so children do not inherit them silently.
-	file := os.NewFile(3, "daemon-activated-socket")
-	listener, err := net.FileListener(file)
+	var lc net.ListenConfig
+	listener, err := lc.Listen(ctx, "unix", cfg.Socket)
 	if err != nil {
-		return nil, false, fmt.Errorf("use activated daemon socket: %w", err)
+		return nil, fmt.Errorf("listen on daemon socket: %w", err)
 	}
-	_ = file.Close()
-	for fd := 3; fd < int(fds)+3; fd++ {
-		_ = syscall.Close(fd)
+	if err := os.Chmod(cfg.Socket, 0o600); err != nil {
+		_ = listener.Close()
+		return nil, fmt.Errorf("protect daemon socket: %w", err)
 	}
-	os.Unsetenv("LISTEN_PID")
-	os.Unsetenv("LISTEN_FDS")
-	os.Unsetenv("LISTEN_FDNAMES")
-	return listener, true, nil
+	return listener, nil
+}
+
+func (s *server) serveHTTP(ctx context.Context, local, network net.Listener, handler http.Handler) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	base := func(net.Listener) context.Context { return ctx }
+	cli := &http.Server{Handler: s.routes(), ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 16 << 10, BaseContext: base}
+	mcpHTTP := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10, BaseContext: base}
+	result := make(chan error, 2)
+	go func() { result <- cli.Serve(local) }()
+	go func() { result <- mcpHTTP.Serve(network) }()
+	err := sdNotify("READY=1")
+	if err == nil {
+		slog.Info("daemon ready", "socket", local.Addr(), "mcp", "http://"+network.Addr().String()+"/mcp", "version", model.Version)
+		select {
+		case <-ctx.Done():
+		case err = <-result:
+		}
+	}
+	cancel()
+	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	for _, srv := range []*http.Server{mcpHTTP, cli} {
+		if shutdownErr := srv.Shutdown(shutdown); shutdownErr != nil {
+			_ = srv.Close()
+			err = errors.Join(err, shutdownErr)
+		}
+	}
+	return err
 }
 
 // sdNotify sends one state line to the service manager notify socket.

@@ -213,6 +213,7 @@ type FileInfo struct {
 	Size       int64     `json:"size"`
 	Mode       string    `json:"mode"`
 	Directory  bool      `json:"directory"`
+	Symlink    bool      `json:"symlink,omitempty"`
 	ModifiedAt time.Time `json:"modified_at"`
 }
 
@@ -238,7 +239,7 @@ type FileResult struct {
 	Notice    string     `json:"notice,omitempty"`
 }
 
-// Connection credentials stay inside the daemon and are never serialized.
+// Connection credentials stay inside the process that owns the session.
 type Connection struct {
 	BaseURL    string
 	Host       string
@@ -276,7 +277,7 @@ type Files interface {
 	Read(context.Context, string) (io.ReadCloser, error)
 	Write(context.Context, string, io.Reader, int64, bool) (FileInfo, error)
 	Mkdir(context.Context, string) error
-	Rename(context.Context, string, string) error
+	Rename(context.Context, string, string, bool) error
 	Remove(context.Context, string, bool) error
 	Close() error
 	Transport() string

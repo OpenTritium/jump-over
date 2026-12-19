@@ -58,10 +58,44 @@ func (pending *loginChallenge) clearCaptcha() {
 	}
 }
 
+func (pending *loginChallenge) discard() {
+	if pending == nil {
+		return
+	}
+	pending.clearCaptcha()
+	if pending.attempt != nil {
+		pending.attempt.client.CloseIdleConnections()
+		pending.attempt = nil
+	}
+}
+
+func (m *Manager) newLoginChallenge(p *profile, password string, remember bool) (*loginChallenge, error) {
+	// Run every login attempt on a clean cookie jar. Reusing a valid session
+	// cookie makes JumpServer redirect GET /core/auth/login/ with 302, and a
+	// failed re-authentication must not discard the existing session.
+	attempt, err := m.makeProfile(profileData{
+		Name:     p.data.Name,
+		BaseURL:  p.data.BaseURL,
+		Username: p.data.Username,
+		OrgID:    p.data.OrgID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &loginChallenge{password: password, remember: remember, attempt: attempt}, nil
+}
+
 func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.LoginRequest) (model.AuthStatus, error) {
 	pending := p.pending
+	if pending == nil {
+		return model.AuthStatus{}, model.Errorf("INTERNAL_ERROR", "login challenge is missing")
+	}
+	attempt := pending.attempt
+	if attempt == nil {
+		attempt = p
+	}
 	if pending.form == nil {
-		response, body, err := m.request(ctx, p, http.MethodGet, loginPath, nil, "")
+		response, body, err := m.request(ctx, attempt, http.MethodGet, loginPath, nil, "")
 		if err != nil {
 			return model.AuthStatus{}, err
 		}
@@ -79,11 +113,11 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 				}
 			}
 			if pending.captchaField != "" {
-				imageURL, err := p.base.Parse(image)
-				if err != nil || imageURL.Host != p.base.Host || imageURL.Scheme != p.base.Scheme {
+				imageURL, err := attempt.base.Parse(image)
+				if err != nil || imageURL.Host != attempt.base.Host || imageURL.Scheme != attempt.base.Scheme {
 					return model.AuthStatus{}, model.Errorf("LOGIN_PROTOCOL_ERROR", "captcha image must belong to the login server")
 				}
-				response, imageBody, err := m.request(ctx, p, http.MethodGet, imageURL.RequestURI(), nil, "")
+				response, imageBody, err := m.request(ctx, attempt, http.MethodGet, imageURL.RequestURI(), nil, "")
 				if err != nil {
 					return model.AuthStatus{}, err
 				}
@@ -125,8 +159,8 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 		if method == "passkey" || method == "face" {
 			return model.AuthStatus{}, model.Errorf("MFA_REQUIRED", "this MFA method requires the server's interactive browser flow")
 		}
-		form := url.Values{"csrfmiddlewaretoken": {csrfToken(p)}, "mfa_type": {method}, "code": {request.MFACode}}
-		response, _, err := m.request(ctx, p, http.MethodPost, mfaPath, strings.NewReader(form.Encode()), "application/x-www-form-urlencoded")
+		form := url.Values{"csrfmiddlewaretoken": {csrfToken(attempt, pending)}, "mfa_type": {method}, "code": {request.MFACode}}
+		response, _, err := m.request(ctx, attempt, http.MethodPost, mfaPath, strings.NewReader(form.Encode()), "application/x-www-form-urlencoded")
 		if err != nil {
 			return model.AuthStatus{}, err
 		}
@@ -138,7 +172,7 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 	} else {
 		pending.clearCaptcha()
 		var publicKey string
-		for _, cookie := range p.client.Jar.Cookies(p.base) {
+		for _, cookie := range attempt.client.Jar.Cookies(attempt.base) {
 			if cookie.Name == "jms_public_key" {
 				publicKey = cookie.Value
 			}
@@ -150,13 +184,13 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 		if err != nil {
 			return model.AuthStatus{}, err
 		}
-		form := url.Values{"csrfmiddlewaretoken": {csrfToken(p)}, "username": {p.data.Username}, "password": {password}, "auto_login": {"on"}}
+		form := url.Values{"csrfmiddlewaretoken": {csrfToken(attempt, pending)}, "username": {attempt.data.Username}, "password": {password}, "auto_login": {"on"}}
 		if pending.captchaField != "" {
 			form.Set(pending.captchaField, pending.captchaKey)
 			answerField := strings.TrimSuffix(pending.captchaField, "_0") + "_1"
 			form.Set(answerField, request.Captcha)
 		}
-		response, _, err := m.request(ctx, p, http.MethodPost, loginPath, strings.NewReader(form.Encode()), "application/x-www-form-urlencoded")
+		response, _, err := m.request(ctx, attempt, http.MethodPost, loginPath, strings.NewReader(form.Encode()), "application/x-www-form-urlencoded")
 		if err != nil {
 			return model.AuthStatus{}, err
 		}
@@ -173,12 +207,12 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 		if location == "" {
 			break
 		}
-		target, err := p.base.Parse(location)
-		if err != nil || target.Host != p.base.Host || target.Scheme != p.base.Scheme {
+		target, err := attempt.base.Parse(location)
+		if err != nil || target.Host != attempt.base.Host || target.Scheme != attempt.base.Scheme {
 			return model.AuthStatus{}, model.Errorf("LOGIN_PROTOCOL_ERROR", "login redirected outside the configured server")
 		}
 		if strings.HasPrefix(target.Path, mfaPath) {
-			response, body, err := m.request(ctx, p, http.MethodGet, target.RequestURI(), nil, "")
+			response, body, err := m.request(ctx, attempt, http.MethodGet, target.RequestURI(), nil, "")
 			if err != nil {
 				return model.AuthStatus{}, err
 			}
@@ -196,7 +230,7 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 			}
 			if method == "sms" || method == "email" {
 				encoded, _ := json.Marshal(map[string]string{"type": method})
-				response, _, err := m.request(ctx, p, http.MethodPost, "/api/v1/authentication/mfa/send-code/", strings.NewReader(string(encoded)), "application/json")
+				response, _, err := m.request(ctx, attempt, http.MethodPost, "/api/v1/authentication/mfa/send-code/", strings.NewReader(string(encoded)), "application/json")
 				if err != nil {
 					return model.AuthStatus{}, err
 				}
@@ -214,7 +248,7 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 		if !strings.Contains(target.Path, "/auth/login/guard/") {
 			break
 		}
-		response, _, err := m.request(ctx, p, http.MethodGet, target.RequestURI(), nil, "")
+		response, _, err := m.request(ctx, attempt, http.MethodGet, target.RequestURI(), nil, "")
 		if err != nil {
 			return model.AuthStatus{}, err
 		}
@@ -226,33 +260,40 @@ func (m *Manager) loginLocked(ctx context.Context, p *profile, request model.Log
 		}
 		location = response.Header.Get("Location")
 	}
-	if err := m.verifyLocked(ctx, p); err != nil {
+	if err := m.verifySessionLocked(ctx, attempt); err != nil {
 		return model.AuthStatus{}, err
 	}
+	if err := p.replaceCookies(attempt.data.Cookies); err != nil {
+		return model.AuthStatus{}, err
+	}
+	p.verified = attempt.verified
+	p.pending = nil
+	p.data.Blocked = false
 	if pending.remember {
 		if err := m.secrets.Set(keyringService, credentialName(p), pending.password); err != nil {
+			_ = m.save(p)
+			attempt.client.CloseIdleConnections()
 			return model.AuthStatus{}, model.Errorf("KEYRING_UNAVAILABLE", "login succeeded but password could not be saved in the system credential store. Unlock it or log in without --remember")
 		}
 		p.data.Remembered = true
 	}
-	p.pending = nil
-	p.data.Blocked = false
+	attempt.client.CloseIdleConnections()
 	if err := m.save(p); err != nil {
 		return model.AuthStatus{}, err
 	}
 	status := m.authenticatedStatus(p)
-	status.Message = "Login verified. The daemon maintains this profile; sessions survive individual CLI and MCP calls."
+	status.Message = "Login verified. Local JumpOver processes can use this profile."
 	return status, nil
 }
 
-func csrfToken(p *profile) string {
+func csrfToken(p *profile, pending *loginChallenge) string {
 	for _, cookie := range p.client.Jar.Cookies(p.base) {
 		if cookie.Name == "jms_csrftoken" {
 			return cookie.Value
 		}
 	}
-	if p.pending != nil {
-		return p.pending.form["csrfmiddlewaretoken"]
+	if pending != nil {
+		return pending.form["csrfmiddlewaretoken"]
 	}
 	return ""
 }

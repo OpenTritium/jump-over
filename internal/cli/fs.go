@@ -128,6 +128,7 @@ type fsMoveCmd struct {
 	Session     string `arg:"" help:"Session id (or '-')."`
 	Path        string `arg:"" help:"Absolute remote source path."`
 	Destination string `arg:"" help:"Absolute remote destination path."`
+	Overwrite   bool   `help:"Allow replacing an existing destination when the transport supports atomic rename."`
 }
 
 func (c *fsMoveCmd) Run(env *cmdEnv) error {
@@ -135,7 +136,7 @@ func (c *fsMoveCmd) Run(env *cmdEnv) error {
 	if err != nil {
 		return err
 	}
-	res, err := env.Files(env.ctx, id, model.FileRequest{Action: "mv", Path: c.Path, Destination: c.Destination})
+	res, err := env.Files(env.ctx, id, model.FileRequest{Action: "mv", Path: c.Path, Destination: c.Destination, Overwrite: c.Overwrite})
 	if err != nil {
 		return err
 	}
@@ -145,7 +146,7 @@ func (c *fsMoveCmd) Run(env *cmdEnv) error {
 type fsRemoveCmd struct {
 	Session   string `arg:"" help:"Session id (or '-')."`
 	Path      string `arg:"" help:"Absolute remote path to delete."`
-	Recursive bool   `help:"Allow deleting non-empty directories."`
+	Recursive bool   `help:"Required to delete any directory, including an empty one."`
 	Confirm   bool   `help:"Required confirmation; deletion is refused without it."`
 }
 

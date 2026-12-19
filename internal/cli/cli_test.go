@@ -180,6 +180,10 @@ func TestFsRecursiveFlagParsing(t *testing.T) {
 	if !put.Fs.Put.Recursive || !put.Fs.Put.Overwrite {
 		t.Fatalf("fs put flags parsed wrong: %+v", put.Fs.Put)
 	}
+	move := parseForTest(t, []string{"fs", "mv", "s1", "/source", "/target", "--overwrite"})
+	if !move.Fs.Move.Overwrite {
+		t.Fatalf("fs mv flags parsed wrong: %+v", move.Fs.Move)
+	}
 }
 
 func TestAuthImportRemoved(t *testing.T) {
@@ -190,8 +194,24 @@ func TestAuthImportRemoved(t *testing.T) {
 	}
 }
 
+func TestServerModesRejectMixedOptions(t *testing.T) {
+	for _, args := range [][]string{
+		{"mcp", "serve"},
+		{"mcp", "serve", "--transport=stdio"},
+		{"spawn", "--listen=127.0.0.1:18765"},
+		{"spawn", "--token-file=private"},
+		{"daemon", "--transport=stdio"},
+	} {
+		var stdout, stderr bytes.Buffer
+		status, err := Run(t.Context(), args, &stdout, &stderr)
+		if status != exitUsage || err == nil || stdout.Len() != 0 {
+			t.Errorf("%v: status=%d err=%v stdout=%q", args, status, err, stdout.String())
+		}
+	}
+}
+
 func TestHelpSucceedsWithoutRequiredArguments(t *testing.T) {
-	for _, args := range [][]string{{"--help"}, {"open", "--help"}, {"fs", "put", "--help"}, {"mcp", "serve", "--help"}} {
+	for _, args := range [][]string{{"--help"}, {"open", "--help"}, {"fs", "put", "--help"}, {"spawn", "--help"}, {"daemon", "--help"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			status, err := Run(t.Context(), args, &stdout, &stderr)

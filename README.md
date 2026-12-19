@@ -1,8 +1,8 @@
 # JumpOver
 
-面向 agent 的 JumpServer 会话工具。一个 `jump` 程序提供 CLI、自动启动的本地 daemon 和 MCP stdio 服务。
+面向 agent 的 JumpServer 会话工具。`jump spawn` 为宿主提供独立的 stdio MCP 会话，`jump daemon` 常驻后台，直接为 HTTP MCP 客户端和本机 CLI 提供共享会话。
 
-CLI 调用结束后，daemon 继续持有远端 shell；终端、文件操作和可补读事件归属于明确的 session。远端空闲回收与最大连接时间遵循 JumpServer 策略。
+选择模式决定了谁持有远端连接。两种模式都支持连续执行命令、文件操作和按游标补读事件。远端空闲回收与最大连接时间遵循 JumpServer 策略。
 
 ## 安装
 
@@ -34,11 +34,11 @@ just test       # race detector 与行为测试
 just check      # 格式检查、lint、测试、编译
 ```
 
-运行环境为 Linux 或 macOS；本地通信使用受当前用户权限保护的 Unix socket。Linux 的“记住登录”使用 Secret Service，macOS 使用系统 Keychain。
+运行环境为 Linux 或 macOS。Linux 的“记住登录”使用 Secret Service，macOS 使用系统 Keychain。
 
 ## 登录
 
-安装后执行：
+在运行 JumpOver 的机器上登录。只使用 `spawn` 时可以直接登录。使用共享会话时，先运行 `jump daemon` 或安装下方的 systemd 用户服务。
 
 ```sh
 jump login --base-url https://jump.example.com --username alice --remember
@@ -49,7 +49,7 @@ jump auth status
 
 自动化入口可用 `--password-stdin` 读取一行密码。不要把密码放进命令行参数、仓库、MCP 配置或模型对话。
 
-已有 profile 直接运行 `jump login`。登录仍有效时返回当前状态，失效时沿用已有服务器和用户名并提示输入密码。遇到未完成的验证码或 MFA 时继续原来的验证。`jump login --validate` 只报告状态，不提示输入。`jump auth status` 只在登录已验证且服务器提供到期时间时显示 `expires_at`。
+已有 profile 直接运行 `jump login`。登录仍有效时返回当前状态，失效时沿用已有服务器和用户名并提示输入密码。daemon 运行时可以跨 CLI 调用继续验证码或 MFA。单独使用 `spawn` 时，请在同一次本地登录中完成验证。`jump login --validate` 只报告状态，不提示输入。`jump auth status` 只在登录已验证且服务器提供到期时间时显示 `expires_at`。
 
 验证码图片和提示显示在本地交互终端，stdout 保留给命令结果。默认根据终端环境选择 Kitty Graphics、iTerm2 内联图片或 Sixel。其他常规终端和多路复用器默认用字符显示。可用 `jump login --captcha-protocol=kitty` 指定协议，选项为 `auto`、`kitty`、`iterm2`、`sixel`、`text` 和 `none`。选择 `none`、终端为 `dumb` 或图片无法解码时，提示会保留文件路径。
 
@@ -57,13 +57,15 @@ jump auth status
 
 ## 会话与命令
 
+CLI 的会话命令连接本机常驻的 `jump daemon`，与 HTTP 客户端共用会话。`spawn` 的私有会话仅能通过启动它的宿主访问。
+
 ```sh
 jump assets
 jump open prod-web --account deploy
 jump sessions
 ```
 
-后续使用 `open` 返回的 `session_id`：
+后续使用 `open` 返回的 `session_id`。只有一个活动会话时，CLI 和 MCP 都可用 `-` 代替 ID。范围限于当前 `spawn` 或所连接的 `daemon`，已关闭的会话不参与选择。
 
 ```sh
 jump run s_example --wait 2s -- 'cd /srv/app && export APP_ENV=prod && pwd'
@@ -111,60 +113,76 @@ jump fs put --recursive s_example ./dist /dist
 jump fs get --recursive s_example /dist ./dist-copy
 ```
 
-路径位于 JumpServer 提供的文件根目录中；该根目录可能映射到服务器的 `/tmp` 等位置。上传、下载默认拒绝覆盖，显式使用 `--overwrite` 才允许替换。目录只接受 `--recursive`：上传把本地目录内容镜像到远端目标目录，下载把远端目录树写入本地目标目录；已有目标目录默认拒绝写入，`--overwrite` 才允许合并并替换同名文件。删除目录还需要 `--recursive`。文件传输同样返回操作 ID、进度和完成事件。
+路径位于 JumpServer 提供的文件根目录中；该根目录可能映射到服务器的 `/tmp` 等位置。上传、下载默认拒绝覆盖，显式使用 `--overwrite` 才允许替换。目录只接受 `--recursive`：上传把本地目录内容镜像到远端目标目录，下载把远端目录树写入本地目标目录；已有目标目录默认拒绝写入，`--overwrite` 才允许合并并替换同名文件。删除任何目录（包括空目录）都需要 `--recursive`。`mv` 默认拒绝已存在的目标；`--overwrite` 仅在通道支持原子替换时生效，否则明确报错。本地和远端符号链接都会被拒绝，不会跟随链接读写或递归删除。文件传输同样返回操作 ID、进度和完成事件。
 
 原生 SSH/SFTP 与 KoKo 网页通道在连接建立阶段选择；已经派发的操作不会因切换通道而重新执行。
 
 ## Agent 接入
 
-### 运行与目录
+| 启动命令 | MCP 连接 | 会话范围 | 断开客户端后 |
+| --- | --- | --- | --- |
+| `jump spawn` | stdio | 当前宿主启动的单个进程 | 关闭远端连接并丢弃本次历史 |
+| `jump daemon` | Streamable HTTP | 同一 daemon 的各个客户端和本机 CLI | 远端连接继续由 daemon 持有，历史保留 |
 
-CLI、MCP 与宿主 agent 共用同一个本地 daemon；状态与运行文件按 XDG 目录约定分离：
+### spawn 随宿主运行
 
-| 内容 | 路径 |
-| --- | --- |
-| 状态（数据库、凭据、known_hosts、兜底日志） | `$XDG_STATE_HOME/jumpover`（默认 `~/.local/state/jumpover`） |
-| 运行文件（控制 socket、启动锁） | `$XDG_RUNTIME_DIR/jumpover` |
-| 覆盖目录 | `JUMPOVER_STATE_DIR`、`JUMPOVER_RUNTIME_DIR` 或根参数 `--state-dir` |
-
-推荐由 systemd user unit 管理宿主 daemon（socket 激活，日志进 journal）：
-
-```sh
-just units                                            # 安装并启动 jumpover-daemon.socket
-systemctl --user status jumpover-daemon.socket        # 查看状态
-journalctl --user -u jumpover-daemon.service -f       # 查看日志
-```
-
-未安装 unit 时，CLI 与 MCP 会在首次调用时自动拉起前台 daemon；安装后优先通过 `systemctl --user start jumpover-daemon.socket` 按需启动。
-
-### 统一入口
-
-可执行命令的 agent 使用 CLI：默认输出 JSON，`watch` 输出 NDJSON。支持 MCP 的 agent 使用统一的 stdio 入口：
-
-```sh
-jump mcp serve
-```
-
-沙箱（如 Flatpak 应用）内通过宿主入口连接同一 daemon，沙箱内外共用会话：
-
-```sh
-flatpak-spawn --host jump mcp serve
-```
-
-在沙箱宿主（如 Magpie）的 MCP 配置中固定两个目录变量，避免继承沙箱内路径：
+把下面的配置交给支持 stdio 的宿主。宿主负责启动进程并保持标准输入打开，无需 systemd、监听端口或 MCP 令牌。
 
 ```json
 {
-  "command": "flatpak-spawn",
-  "args": ["--host", "jump", "mcp", "serve"],
-  "env": {
-    "JUMPOVER_STATE_DIR": "/home/USER/.local/state/jumpover",
-    "JUMPOVER_RUNTIME_DIR": "/run/user/UID"
+  "command": "jump",
+  "args": ["spawn"]
+}
+```
+
+宿主关闭输入管道或退出后，`spawn` 回收 SSH、Web 终端和文件通道。重新启动或另开一个 `spawn` 会得到独立的空会话列表。远端自行脱离终端的后台任务仍可能存在。
+
+`spawn` 读取本地登录配置。登录过期时，在同一用户和状态目录下运行 `jump login`，已有宿主下一次访问会读取新配置。保存密码、自动重新登录和交互式验证由本地登录命令或常驻 daemon 处理。
+
+### daemon 持续运行
+
+直接运行 `jump daemon`，或在 Linux 宿主机的源码目录执行以下命令，由 systemd 用户实例管理一个常驻服务。
+
+```sh
+just install
+just units
+jump login
+```
+
+daemon 在首次启动时创建私有令牌文件，后续启动沿用该令牌。默认值如下。
+
+| 内容 | 路径 |
+| --- | --- |
+| 登录配置、known_hosts、daemon 的数据库与 `mcp.token` | `$XDG_STATE_HOME/jumpover`（默认 `~/.local/state/jumpover`） |
+| CLI 控制 socket、进程锁、spawn 临时数据 | `$XDG_RUNTIME_DIR/jumpover` |
+| 覆盖目录 | `JUMPOVER_STATE_DIR`、`JUMPOVER_RUNTIME_DIR` 或根参数 `--state-dir` |
+
+MCP 客户端直接连接 daemon 的 `/mcp`。CLI 通过同一进程的私有 Unix socket 访问会话和登录接口，登录接口只在本机 socket 上提供。使用 `jump daemon --listen=127.0.0.1:18766 --token-file=/path/to/token` 可以指定其他回环端口和已有的私密令牌文件。
+
+在 Magpie 等客户端中选择 Streamable HTTP，填入以下地址和请求头。将 `<token>` 替换为宿主机 `~/.local/state/jumpover/mcp.token` 的单行内容，保留 `Bearer ` 前缀。Flatpak 客户端只需能访问宿主机回环网络，无需配置启动命令和目录变量。
+
+```json
+{
+  "transport": "http",
+  "url": "http://127.0.0.1:18765/mcp",
+  "headers": {
+    "Authorization": "Bearer <token>"
   }
 }
 ```
 
-所有宿主共用 daemon 的 session 和操作状态。主动提醒通过 `watch` 接入宿主的后台通知能力；收到协议通知是否能唤醒模型由宿主决定。基础工作流始终可通过 `read`、`wait` 恢复。
+令牌授予该用户的全部 MCP 工具权限，包括执行远端命令和读写文件。文件权限设为 `0600`，自备令牌应为至少 32 个字符的随机 Bearer 令牌。更换令牌后重启 `jumpover-daemon.service` 并同步更新客户端。HTTP 只接受回环地址，Host 必须匹配监听地址或同端口的 `localhost`，有 Origin 时须与请求同源。
+
+```sh
+systemctl --user status jumpover-daemon.service
+journalctl --user -u jumpover-daemon.service -f
+```
+
+已有 stdio 客户端将启动命令改为 `jump spawn`。从旧的 socket 激活部署升级时，先确认会话可以关闭，再停用原有的 `jumpover-daemon.socket` 和已安装的 `jumpover-mcp.socket`、`jumpover-mcp.service`，随后运行 `just units`。停止或重启 daemon 会关闭它持有的连接，客户端重连后可以查看历史。
+
+### 会话与输出
+
+CLI 默认输出 JSON，`watch` 输出 NDJSON。主动提醒通过 `watch` 接入宿主的后台通知能力。会话记录保留期间可通过 `read`、`wait` 补读结果。
 
 `run`、`read`、`wait`、`cancel` 和 `watch` 会将远端程序直接输出的 Kitty Graphics、iTerm2 内联图片及 Sixel 图像作为 MCP 图片附件返回。正文用 `[image 1]` 等标记保留位置，重复图片共用一个附件。远端程序需发送图像数据，单独打印路径或请求读取终端所在机器上的文件不会触发下载。
 
@@ -176,4 +194,4 @@ flatpak-spawn --host jump mcp serve
 
 配置、凭据引用、数据库和已知主机密钥放在用户状态目录，目录权限为 `0700`，敏感状态文件为 `0600`。原生 SSH 首次连接记录主机密钥，后续密钥变化拒绝连接。
 
-会话与操作记录使用 bbolt 持久化，事件按序保留并受配额限制。超过保留窗口的游标会报告明确缺口；daemon 重启保留历史记录，不伪装成恢复了原来的远端连接。
+daemon 使用 bbolt 持久化会话与操作记录。`spawn` 只保留当前进程的临时记录。事件按序保留并受配额限制。超过保留窗口的游标会报告明确缺口。daemon 重启保留历史记录，原来的远端连接无法恢复。

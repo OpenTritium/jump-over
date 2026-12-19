@@ -1,7 +1,5 @@
 [Unit]
-Description=JumpOver JumpServer daemon
-Requires=jumpover-daemon.socket
-After=jumpover-daemon.socket
+Description=JumpOver shared sessions and local HTTP MCP server
 
 [Service]
 ExecSearchPath=%h/.local/bin
@@ -10,6 +8,7 @@ ExecStart=jump --state-dir %h/.local/state/jumpover daemon
 Type=notify
 Restart=on-failure
 RestartSec=1
+UMask=0077
 
 [Install]
 WantedBy=default.target

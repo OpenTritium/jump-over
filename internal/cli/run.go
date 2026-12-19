@@ -183,15 +183,7 @@ func (c *readCmd) Run(env *cmdEnv) error {
 	if err != nil {
 		return err
 	}
-	opID := c.Operation
-	if opID == "" {
-		latest, err := env.client.LatestOperationID(env.ctx, id)
-		if err != nil {
-			return err
-		}
-		opID = latest
-	}
-	op, err := env.WaitOperation(env.ctx, id, opID, c.Wait.Duration())
+	op, err := env.WaitOperation(env.ctx, id, c.Operation, c.Wait.Duration())
 	if err != nil {
 		return err
 	}

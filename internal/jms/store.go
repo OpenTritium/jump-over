@@ -55,23 +55,57 @@ func (m *Manager) load() error {
 		return err
 	}
 	for _, path := range paths {
-		data, err := os.ReadFile(path)
+		p, err := m.readProfile(path)
 		if err != nil {
 			return err
 		}
-		var saved profileData
-		if err := json.Unmarshal(data, &saved); err != nil {
-			return fmt.Errorf("decode authentication profile %s: %w", filepath.Base(path), err)
-		}
-		if !profileName.MatchString(saved.Name) {
-			return fmt.Errorf("invalid stored authentication profile name")
-		}
-		p, err := m.makeProfile(saved)
-		if err != nil {
-			return err
-		}
-		m.profiles[saved.Name] = p
+		m.profiles[p.data.Name] = p
 	}
+	return nil
+}
+
+func (m *Manager) readProfile(path string) (*profile, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var saved profileData
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return nil, fmt.Errorf("decode authentication profile %s: %w", filepath.Base(path), err)
+	}
+	if !profileName.MatchString(saved.Name) || filepath.Base(path) != "auth-"+saved.Name+".json" {
+		return nil, fmt.Errorf("invalid stored authentication profile name")
+	}
+	return m.makeProfile(saved)
+}
+
+// refresh runs under m.mu. save always publishes a new file by rename.
+func (m *Manager) refresh(name string) error {
+	if !profileName.MatchString(name) {
+		return fmt.Errorf("invalid profile name")
+	}
+	path := filepath.Join(m.cfg.Dir, "auth-"+name+".json")
+	info, err := os.Stat(path)
+	old := m.profiles[name]
+	if old != nil {
+		if err == nil && os.SameFile(old.source, info) && info.ModTime().Equal(old.source.ModTime()) {
+			return nil
+		}
+		old.client.CloseIdleConnections()
+		delete(m.profiles, name)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	p, err := m.readProfile(path)
+	if err != nil {
+		return err
+	}
+	p.source = info
+	m.profiles[name] = p
 	return nil
 }
 

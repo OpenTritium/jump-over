@@ -10,7 +10,7 @@ import (
 
 // rootCmd is the Kong model of the CLI. Parsing is separate from execution.
 type rootCmd struct {
-	StateDir string `help:"State directory holding the daemon socket and auth state (default $JUMPOVER_STATE_DIR or the platform config dir)."`
+	StateDir string `help:"Directory for login profiles, known hosts and daemon history (default $JUMPOVER_STATE_DIR or XDG state directory)."`
 
 	JSON  bool `default:"true" negatable:"" help:"Structured JSON output (default true); --json=false selects human-readable text."`
 	Quiet bool `help:"Suppress informational notes on stderr."`
@@ -31,16 +31,8 @@ type rootCmd struct {
 	Wait      waitCmd          `cmd:"" help:"Bounded wait for an operation to finish."`
 	Watch     watchCmd         `cmd:"" help:"Stream session events as NDJSON."`
 	Fs        fsCmd            `cmd:"" help:"File operations (ls/stat/get/put/mkdir/mv/rm) via SFTP."`
-	Daemon    daemonCmd        `cmd:"" help:"Run the local daemon directly."`
-	Mcp       mcpCmd           `cmd:"" help:"MCP server commands."`
-}
-
-type mcpCmd struct {
-	Serve mcpServeCmd `cmd:"" help:"Run the MCP stdio server."`
-}
-
-type mcpServeCmd struct {
-	StateDirOverride string `help:"State directory override for the MCP server."`
+	Spawn     spawnCmd         `cmd:"" help:"Serve private MCP sessions on stdio. Closing the host pipe closes the remote connections and discards history."`
+	Daemon    daemonCmd        `cmd:"" help:"Keep shared sessions running for CLI and HTTP MCP clients independently of client connections."`
 }
 
 // parsedCLI carries the selected command; Kong parsing is separate from
@@ -52,7 +44,6 @@ type parsedCLI struct {
 	stateDir string
 	run      func(*cmdEnv) error
 	runName  string
-	serveCmd *mcpServeCmd
 	usageErr error
 }
 
@@ -75,7 +66,7 @@ func parseArgs(args []string, stdout, stderr io.Writer) (parsed *parsedCLI) {
 	var root rootCmd
 	parser, err := kong.New(&root,
 		kong.Name("jump"),
-		kong.Description("JumpServer CLI and MCP adapter; all state lives in the local daemon."),
+		kong.Description("JumpServer CLI and MCP server. Use spawn for host-owned sessions or daemon for shared sessions."),
 		kong.Writers(stdout, stderr),
 		kong.Exit(func(code int) { panic(parserExit{code: code}) }),
 	)
@@ -149,8 +140,8 @@ func selectCommand(root *rootCmd, ctx *kong.Context) *parsedCLI {
 		p.run, p.runName = root.Fs.Remove.Run, "fs rm"
 	case "daemon":
 		p.run, p.runName = root.Daemon.Run, "daemon"
-	case "mcp serve":
-		p.serveCmd = &root.Mcp.Serve
+	case "spawn":
+		p.run, p.runName = root.Spawn.Run, "spawn"
 	default:
 		return &parsedCLI{usageErr: fmt.Errorf("no command selected; run `jump --help`")}
 	}

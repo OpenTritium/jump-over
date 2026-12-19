@@ -7,9 +7,9 @@ import (
 )
 
 // Config splits on-disk layout along the XDG base directory spec: Dir holds
-// persistent state (database, credentials, known hosts, fallback daemon log)
+// persistent state (database, credentials, known hosts)
 // under the state directory; RuntimeDir holds machine-local runtime files
-// (control socket, startup lock) under the user runtime directory.
+// (control socket, process lock and temporary spawn data) under the user runtime directory.
 type Config struct {
 	Dir        string
 	RuntimeDir string

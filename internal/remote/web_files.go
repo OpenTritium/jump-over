@@ -96,9 +96,17 @@ func (s *webFiles) request(ctx context.Context, command string, params url.Value
 
 func (s *webFiles) Transport() string { return s.transport }
 
+func elfinderSymlink(entry elfinderEntry) bool {
+	return strings.Contains(strings.ToLower(entry.Mime), "symlink")
+}
+
+func webSymlinkNotAllowed(path string) error {
+	return model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", path)
+}
+
 // openDirectory lists one directory entry's children.
 func (s *webFiles) openDirectory(ctx context.Context, entry elfinderEntry) (elfinderEntry, []elfinderEntry, error) {
-	if entry.Mime != elfinderMimeDirectory {
+	if elfinderSymlink(entry) || entry.Mime != elfinderMimeDirectory {
 		return elfinderEntry{}, nil, model.Errorf("INVALID_ARGUMENT", "remote path %s is not a directory", entry.Name)
 	}
 	payload, err := s.request(ctx, "open", url.Values{"target": {entry.Hash}})
@@ -159,12 +167,14 @@ func (s *webFiles) findChild(ctx context.Context, parent elfinderEntry, name str
 }
 
 func (s *webFiles) toFileInfo(entry elfinderEntry, fullPath string) model.FileInfo {
+	symlink := elfinderSymlink(entry)
 	return model.FileInfo{
 		Name:       entry.Name,
 		Path:       fullPath,
 		Size:       entry.Size,
 		Mode:       elfinderMode(entry),
-		Directory:  entry.Mime == elfinderMimeDirectory,
+		Directory:  !symlink && entry.Mime == elfinderMimeDirectory,
+		Symlink:    symlink,
 		ModifiedAt: time.Unix(entry.Ts, 0).UTC(),
 	}
 }
@@ -173,9 +183,12 @@ func (s *webFiles) toFileInfo(entry elfinderEntry, fullPath string) model.FileIn
 // the transport does not invent numeric modes the protocol does not provide.
 func elfinderMode(entry elfinderEntry) string {
 	var builder strings.Builder
-	if entry.Mime == elfinderMimeDirectory {
+	switch {
+	case elfinderSymlink(entry):
+		builder.WriteByte('l')
+	case entry.Mime == elfinderMimeDirectory:
 		builder.WriteByte('d')
-	} else {
+	default:
 		builder.WriteByte('-')
 	}
 	write := func(condition bool, letter byte) {
@@ -239,6 +252,9 @@ func (s *webFiles) Read(ctx context.Context, raw string) (io.ReadCloser, error) 
 	if err != nil {
 		return nil, err
 	}
+	if elfinderSymlink(entry) {
+		return nil, webSymlinkNotAllowed(cleaned)
+	}
 	if entry.Mime == elfinderMimeDirectory {
 		return nil, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; download a regular file", cleaned)
 	}
@@ -263,6 +279,9 @@ func (s *webFiles) Write(ctx context.Context, raw string, source io.Reader, size
 	existing, exists, err := s.findChild(ctx, parent, name)
 	if err != nil {
 		return model.FileInfo{}, err
+	}
+	if exists && elfinderSymlink(existing) {
+		return model.FileInfo{}, webSymlinkNotAllowed(cleaned)
 	}
 	if exists && existing.Mime == elfinderMimeDirectory {
 		return model.FileInfo{}, model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; choose a file path", cleaned)
@@ -296,14 +315,20 @@ func (s *webFiles) Mkdir(ctx context.Context, raw string) error {
 	if err != nil {
 		return err
 	}
+	if _, exists, err := s.findChild(ctx, parent, remoteBaseName(cleaned)); err != nil {
+		return err
+	} else if exists {
+		return model.Errorf("ALREADY_EXISTS", "remote path %s already exists", cleaned)
+	}
 	if _, err := s.request(ctx, "mkdir", url.Values{"target": {parent.Hash}, "name": {remoteBaseName(cleaned)}}); err != nil {
 		return err
 	}
 	return nil
 }
 
-// Rename moves a path within the virtual root; the destination must not exist.
-func (s *webFiles) Rename(ctx context.Context, raw, destination string) error {
+// Rename moves a path within the virtual root. Web rename cannot atomically
+// replace an existing destination, so overwrite=true is rejected explicitly.
+func (s *webFiles) Rename(ctx context.Context, raw, destination string, overwrite bool) error {
 	source, err := cleanRemotePath(raw)
 	if err != nil {
 		return err
@@ -319,14 +344,23 @@ func (s *webFiles) Rename(ctx context.Context, raw, destination string) error {
 	if err != nil {
 		return err
 	}
+	if elfinderSymlink(entry) {
+		return webSymlinkNotAllowed(source)
+	}
 	parent, err := s.resolve(ctx, remoteDirName(target))
 	if err != nil {
 		return err
 	}
-	if _, exists, err := s.findChild(ctx, parent, remoteBaseName(target)); err != nil {
+	if existing, exists, err := s.findChild(ctx, parent, remoteBaseName(target)); err != nil {
 		return err
 	} else if exists {
-		return model.Errorf("ALREADY_EXISTS", "rename destination %s exists", target)
+		if elfinderSymlink(existing) && overwrite {
+			return webSymlinkNotAllowed(target)
+		}
+		if overwrite {
+			return model.Errorf("NATIVE_UNAVAILABLE", "web transport cannot atomically overwrite rename destination %s; remove it explicitly first", target)
+		}
+		return model.Errorf("ALREADY_EXISTS", "rename destination %s exists; web transport does not support overwrite", target)
 	}
 	_, err = s.request(ctx, "rename", url.Values{"target": {entry.Hash}, "name": {remoteBaseName(target)}})
 	return err
@@ -345,8 +379,16 @@ func (s *webFiles) Remove(ctx context.Context, raw string, recursive bool) error
 	if err != nil {
 		return err
 	}
-	if entry.Mime == elfinderMimeDirectory && !recursive {
-		return model.Errorf("CONFIRM_REQUIRED", "remote path %s is a directory; set recursive=true to delete its contents", cleaned)
+	if elfinderSymlink(entry) {
+		return webSymlinkNotAllowed(cleaned)
+	}
+	if entry.Mime == elfinderMimeDirectory {
+		if !recursive {
+			return model.Errorf("INVALID_ARGUMENT", "remote path %s is a directory; set recursive=true to delete it and its contents", cleaned)
+		}
+		if err := s.validateRemovableTree(ctx, entry, cleaned); err != nil {
+			return err
+		}
 	}
 	payload, err := s.request(ctx, "rm", url.Values{"targets[]": {entry.Hash}})
 	if err != nil {
@@ -358,6 +400,25 @@ func (s *webFiles) Remove(ctx context.Context, raw string, recursive bool) error
 		}
 	}
 	return model.Errorf("NATIVE_UNAVAILABLE", "KoKo elFinder did not confirm deletion of %s", cleaned)
+}
+
+func (s *webFiles) validateRemovableTree(ctx context.Context, entry elfinderEntry, fullPath string) error {
+	if elfinderSymlink(entry) {
+		return webSymlinkNotAllowed(fullPath)
+	}
+	if entry.Mime != elfinderMimeDirectory {
+		return nil
+	}
+	_, children, err := s.openDirectory(ctx, entry)
+	if err != nil {
+		return err
+	}
+	for _, child := range children {
+		if err := s.validateRemovableTree(ctx, child, remoteJoin(fullPath, child.Name)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close shuts down the websocket and expires the connection token.

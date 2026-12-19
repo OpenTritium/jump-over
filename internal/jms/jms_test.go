@@ -124,6 +124,10 @@ func (f *loginFixture) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("fixture image"))
 	case loginPath:
 		if r.Method == http.MethodGet {
+			if cookie, err := r.Cookie("jms_sessionid"); err == nil && cookie.Value == "session-fixture" && f.valid.Load() {
+				http.Redirect(w, r, "/luna/", http.StatusFound)
+				return
+			}
 			der, _ := x509.MarshalPKIXPublicKey(&f.private.PublicKey)
 			public := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 			http.SetCookie(w, &http.Cookie{Name: "jms_public_key", Value: public, Path: "/"})
@@ -248,6 +252,80 @@ func TestPasswordLoginAndServerSideExpiryRecovery(t *testing.T) {
 	}
 	if !status.WebAuthenticated || fixture.logins.Load() != 2 {
 		t.Fatalf("future cookie expiry hid server invalidation: %+v logins=%d", status, fixture.logins.Load())
+	}
+}
+
+func TestRememberLoginWhileAuthenticatedUsesCleanAttempt(t *testing.T) {
+	fixture := newLoginFixture(t, false)
+	manager, secrets := authManager(t, fixture)
+	initial := fixtureLogin(t, manager, fixture, false)
+	if !initial.WebAuthenticated || initial.Remembered {
+		t.Fatalf("initial login state wrong: %+v", initial)
+	}
+	status, err := manager.Login(t.Context(), model.LoginRequest{Profile: "default", Password: fixture.password, Remember: true})
+	if err != nil {
+		t.Fatalf("remember login while authenticated failed: %v", err)
+	}
+	if !status.WebAuthenticated || !status.Remembered || fixture.logins.Load() != 2 {
+		t.Fatalf("remember login did not verify a fresh session: %+v logins=%d", status, fixture.logins.Load())
+	}
+	if len(secrets.values) != 1 {
+		t.Fatalf("remembered password was not stored in keyring: %d entries", len(secrets.values))
+	}
+	if err := manager.verifyLocked(t.Context(), mustProfile(t, manager)); err != nil {
+		t.Fatalf("replaced cookies do not verify: %v", err)
+	}
+}
+
+func TestFailedRememberLoginPreservesExistingSession(t *testing.T) {
+	fixture := newLoginFixture(t, false)
+	manager, secrets := authManager(t, fixture)
+	fixtureLogin(t, manager, fixture, false)
+	_, err := manager.Login(t.Context(), model.LoginRequest{Profile: "default", Password: "wrong-password", Remember: true})
+	var failure *model.Error
+	if !errors.As(err, &failure) || failure.Code != "INVALID_CREDENTIALS" {
+		t.Fatalf("wrong password error = %v, want INVALID_CREDENTIALS", err)
+	}
+	status, err := manager.Status(t.Context(), "default")
+	if err != nil || !status.WebAuthenticated || status.Remembered {
+		t.Fatalf("failed re-login destroyed existing session: %+v, %v", status, err)
+	}
+	if len(secrets.values) != 0 {
+		t.Fatalf("failed login stored a password: %d entries", len(secrets.values))
+	}
+}
+
+func mustProfile(t *testing.T, m *Manager) *profile {
+	t.Helper()
+	p, err := m.get("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestSpawnFollowsLocalLoginAndLogout(t *testing.T) {
+	fixture := newLoginFixture(t, false)
+	owner, _ := authManager(t, fixture)
+	reader := NewReader(owner.cfg)
+	check := func(want bool) {
+		t.Helper()
+		status, err := reader.Status(t.Context(), "default")
+		if err != nil || status.WebAuthenticated != want {
+			t.Fatalf("spawn authentication = %v, want %v: %v", status.State, want, err)
+		}
+	}
+	check(false)
+	fixtureLogin(t, owner, fixture, true)
+	check(true)
+	if err := owner.Logout(t.Context(), "default"); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	fixtureLogin(t, owner, fixture, false)
+	check(true)
+	if _, err := reader.Assets(t.Context(), "../default", ""); err == nil {
+		t.Fatal("spawn accepted a profile path outside its state directory")
 	}
 }
 

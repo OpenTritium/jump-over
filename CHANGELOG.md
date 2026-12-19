@@ -8,11 +8,24 @@
 
 - 交互式 `jump login` 可直接显示验证码，支持 Kitty Graphics、iTerm2、Sixel 和字符显示，可用 `--captcha-protocol` 手动选择。
 - MCP 命令结果与 `watch` 可返回内联图像附件，同时保留正文、退出码和事件游标。
+- 新增 `jump spawn`，通过 stdio 提供宿主私有的 MCP 会话。宿主断开时关闭远端连接、丢弃临时历史。独立登录无需后台服务。
+- `jump daemon` 直接提供带 Bearer 令牌认证的本机 Streamable HTTP MCP，客户端和 CLI 可共享会话，客户端退出后连接继续保留。
+
+### Changed
+
+- 移除 `jump mcp serve`。stdio 客户端改用 `jump spawn`。`just units` 只启用一个常驻的 `jumpover-daemon.service`，从旧部署升级时请先停用 socket 激活。
 
 ### Fixed
 
 - `jump login` 可沿用已配置的服务器和用户名重新登录，恢复验证码或 MFA 时无需再次发送密码。认证失败后不再显示未验证会话的到期时间。
+- 已认证 profile 上执行 `jump login --remember` 时改用干净的 Cookie jar 完成重新验证，不再因登录页 302 报 `SERVER_ERROR`；失败时保留原有会话。
 - `read` 省略操作 ID 时可找到首批事件之后的操作。`watch` 在目标操作结束时停止，即使过滤条件只显示输出。
+- MCP 的 `session="-"` 可选中当前进程唯一的活动会话。有多个活动会话时须明确指定 ID。
+- `transport=web` 的 KoKo WebSocket URL 正确保留端点路径；握手失败时直接报告 HTTP 状态而不跟随登录重定向。
+- SFTP 文件操作通过 `Lstat` 与 `ReadLink` 检测符号链接，拒绝通过链接读取、写入、重命名或删除目标；递归上传先校验本地树再创建远端目录，单文件上传也拒绝本地符号链接。
+- `files rm` 删除目录缺少 `recursive=true` 时返回 `INVALID_ARGUMENT` 并说明原因；`files mv` 接入 `overwrite` 语义，`files mkdir` 对已存在目录返回 `ALREADY_EXISTS`。
+- `cancel` 返回仍在运行的操作时附带异步等待提示；`watch` 与文件工具的 MCP 说明明确历史游标、异步取消、目录递归和退出码语义。
+- 会话命令派发不再持会话状态锁等待终端写入，避免远端 PTY 背压阻塞输出读取。
 
 ## [0.1.2] - 2026-12-18
 

@@ -35,10 +35,10 @@ func (c *waitCmd) Run(env *cmdEnv) error {
 
 type watchCmd struct {
 	Session        string   `arg:"" help:"Session id (or '-')."`
-	After          uint64   `help:"Resume after this event sequence number."`
+	After          uint64   `help:"Resume after this event sequence number (0 replays retained history)."`
 	Types          []string `help:"Only show these event types (repeat or comma-separate)." sep:","`
 	Operations     []string `help:"Only show events for these operation ids." sep:","`
-	UntilOperation string   `help:"Stop after this operation reaches a terminal state."`
+	UntilOperation string   `help:"Stop after this operation reaches a terminal state; does not filter earlier events."`
 	Timeout        duration `help:"Stop after this duration (default unlimited)."`
 }
 

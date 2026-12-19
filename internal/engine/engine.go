@@ -164,6 +164,20 @@ func (e *Engine) Open(ctx context.Context, request model.OpenRequest) (model.Ses
 	return opened, nil
 }
 
+// OnlyLiveSession resolves a shorthand against this process's open shells,
+// without reading any retained history or picking an arbitrary target.
+func (e *Engine) OnlyLiveSession() (string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.sessions) > 1 {
+		return "", model.Errorf("AMBIGUOUS_SESSION", "multiple live sessions. Specify a session ID")
+	}
+	for id := range e.sessions {
+		return id, nil
+	}
+	return "", model.Errorf("NO_LIVE_SESSION", "no live session. Open a session first")
+}
+
 func (e *Engine) Sessions() ([]model.Session, error)       { return e.store.Sessions() }
 func (e *Engine) Session(id string) (model.Session, error) { return e.store.Session(id) }
 func (e *Engine) Events(id string, after uint64, limit int) (model.EventPage, error) {
@@ -204,20 +218,23 @@ func (e *Engine) Run(ctx context.Context, sessionID string, request model.RunReq
 
 func (e *Engine) submit(managed *managedSession, request model.RunRequest, kind string) (model.Operation, error) {
 	managed.mu.Lock()
-	defer managed.mu.Unlock()
 	if managed.snapshot.State == "closed" {
+		managed.mu.Unlock()
 		return model.Operation{}, model.Errorf("SESSION_CLOSED", "session %s is closed; open a new shell", managed.snapshot.ID)
 	}
 	digest := sha256.Sum256([]byte(kind + "\x00" + request.Command))
 	hash := hex.EncodeToString(digest[:])
 	previous, err := e.store.Request(managed.snapshot.ID, request.RequestID, hash)
 	if err != nil {
+		managed.mu.Unlock()
 		return model.Operation{}, err
 	}
 	if previous != nil {
+		managed.mu.Unlock()
 		return *previous, nil
 	}
 	if managed.active != nil {
+		managed.mu.Unlock()
 		return model.Operation{}, model.Errorf("SESSION_BUSY", "session %s is running %s; wait, send interactive input, or interrupt it", managed.snapshot.ID, managed.snapshot.ActiveOperationID)
 	}
 	operation := model.Operation{ID: "o_" + rand.Text(), SessionID: managed.snapshot.ID, Kind: kind, State: "running", Command: request.Command, RequestID: request.RequestID, StartedAt: time.Now().UTC(), Context: managed.snapshot.Context}
@@ -230,24 +247,35 @@ func (e *Engine) submit(managed *managedSession, request model.RunRequest, kind 
 		managed.active = nil
 		managed.snapshot.State = "open"
 		managed.snapshot.ActiveOperationID = ""
+		managed.mu.Unlock()
 		return model.Operation{}, err
 	}
 	e.mu.Lock()
 	e.operations[operation.ID] = running
 	e.mu.Unlock()
-	if _, err := io.WriteString(managed.terminal, shellScript(request.Command, running.token)); err != nil {
+	terminal := managed.terminal
+	managed.mu.Unlock()
+	// Terminal writes can backpressure on a busy remote PTY. Never hold the
+	// session state lock across the write: readTerminal needs the same lock to
+	// drain output and release backpressure.
+	if _, err := io.WriteString(terminal, shellScript(request.Command, running.token)); err != nil {
 		running.mu.Lock()
-		running.snapshot.State = "unknown"
-		now := time.Now().UTC()
-		running.snapshot.FinishedAt = &now
-		running.snapshot.Error = model.Errorf("DISPATCH_UNCERTAIN", "terminal write failed; the remote command may have started. Inspect the machine before retrying")
+		changed := !running.snapshot.Terminal()
+		if changed {
+			running.snapshot.State = "unknown"
+			now := time.Now().UTC()
+			running.snapshot.FinishedAt = &now
+			running.snapshot.Error = model.Errorf("DISPATCH_UNCERTAIN", "terminal write failed; the remote command may have started. Inspect the machine before retrying")
+		}
 		operation = running.snapshot
 		running.mu.Unlock()
-		event := model.Event{SessionID: operation.SessionID, OperationID: operation.ID, Type: "operation.unknown", Operation: &operation}
-		if persistErr := e.commit(nil, &operation, &event, ""); persistErr != nil {
-			return model.Operation{}, errors.Join(err, persistErr)
+		if changed {
+			event := model.Event{SessionID: operation.SessionID, OperationID: operation.ID, Type: "operation.unknown", Operation: &operation}
+			if persistErr := e.commit(nil, &operation, &event, ""); persistErr != nil {
+				return model.Operation{}, errors.Join(err, persistErr)
+			}
+			e.workers.Go(func() { _, _ = e.closeSession(operation.SessionID, "dispatch_uncertain") })
 		}
-		e.workers.Go(func() { _, _ = e.closeSession(operation.SessionID, "dispatch_uncertain") })
 		return operation, nil
 	}
 	return operation, nil
@@ -368,6 +396,20 @@ func (e *Engine) Wait(ctx context.Context, sessionID, operationID string, durati
 	if duration < 0 {
 		return model.Operation{}, model.Errorf("INVALID_ARGUMENT", "wait duration cannot be negative")
 	}
+	if operationID == "" {
+		err := e.EventPages(ctx, sessionID, func(page model.EventPage) bool {
+			if id := page.LatestOperationID(); id != "" {
+				operationID = id
+			}
+			return true
+		})
+		if err != nil {
+			return model.Operation{}, err
+		}
+		if operationID == "" {
+			return model.Operation{}, model.Errorf("NOT_FOUND", "no operations recorded for session %s yet", sessionID)
+		}
+	}
 	waitContext, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
 	for {
@@ -377,7 +419,7 @@ func (e *Engine) Wait(ctx context.Context, sessionID, operationID string, durati
 			return operation, err
 		}
 		if duration == 0 {
-			operation.Notice = "Operation continues in the daemon. Use wait, read or watch with this operation ID."
+			operation.Notice = "Operation continues in this session. Use wait, read or watch with this operation ID."
 			return operation, nil
 		}
 		select {
@@ -462,7 +504,11 @@ func (e *Engine) Cancel(sessionID, operationID string) (model.Operation, error) 
 			return model.Operation{}, err
 		}
 	}
-	return e.Operation(sessionID, operationID)
+	operation, err := e.Operation(sessionID, operationID)
+	if err == nil && !operation.Terminal() {
+		operation.Notice = "Cancellation requested; the operation is still running. Wait with read/wait until it reaches a terminal state before reusing the session."
+	}
+	return operation, err
 }
 
 func (e *Engine) CloseSession(sessionID string) (model.Session, error) {

@@ -9,24 +9,33 @@ import (
 	"github.com/OpenTritium/jump-over/internal/model"
 )
 
-// The CLI talks to the daemon exclusively through the shared rpc.Client
-// (parent-owned): no socket handling, no HTTP logic, no daemon logic here.
+// A standalone login keeps its challenge in this process. A running daemon
+// owns the challenge across CLI invocations and maintains the saved profile.
 
 // ---------------- typed wrappers over the shared HTTP contract ----------------
 
 func (c *cmdEnv) Login(ctx context.Context, req model.LoginRequest) (model.AuthStatus, error) {
+	if c.localAuth != nil {
+		return c.localAuth.Login(ctx, req)
+	}
 	var st model.AuthStatus
 	err := c.client.Call(ctx, "POST", "/v1/auth/login", req, &st)
 	return st, err
 }
 
 func (c *cmdEnv) AuthStatus(ctx context.Context, profile string) (model.AuthStatus, error) {
+	if c.localAuth != nil {
+		return c.localAuth.Status(ctx, profile)
+	}
 	var st model.AuthStatus
 	err := c.client.Call(ctx, "GET", "/v1/auth/"+url.PathEscape(profile), nil, &st)
 	return st, err
 }
 
 func (c *cmdEnv) Logout(ctx context.Context, profile string) error {
+	if c.localAuth != nil {
+		return c.localAuth.Logout(ctx, profile)
+	}
 	return c.client.Call(ctx, "DELETE", "/v1/auth/"+url.PathEscape(profile), nil, nil)
 }
 
@@ -93,7 +102,10 @@ func (c *cmdEnv) Cancel(ctx context.Context, id, opID string) (*model.Operation,
 
 // WaitOperation reads one operation with an optional bounded server-side wait.
 func (c *cmdEnv) WaitOperation(ctx context.Context, id, opID string, wait time.Duration) (*model.Operation, error) {
-	path := "/v1/sessions/" + url.PathEscape(id) + "/operations/" + url.PathEscape(opID)
+	path := "/v1/sessions/" + url.PathEscape(id) + "/operations"
+	if opID != "" {
+		path += "/" + url.PathEscape(opID)
+	}
 	if wait > 0 {
 		path += "?wait_ms=" + strconv.FormatInt(wait.Milliseconds(), 10)
 	}
@@ -106,10 +118,4 @@ func (c *cmdEnv) Files(ctx context.Context, id string, req model.FileRequest) (m
 	var res model.FileResult
 	err := c.client.Call(ctx, "POST", "/v1/sessions/"+url.PathEscape(id)+"/files", req, &res)
 	return res, err
-}
-
-// Watch streams NDJSON model.Event records; callback errors (including
-// errWatchDone) and context cancellation stop the stream promptly.
-func (c *cmdEnv) Watch(ctx context.Context, id string, after uint64, fn func(model.Event) error) error {
-	return c.client.Watch(ctx, id, after, fn)
 }

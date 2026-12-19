@@ -71,7 +71,7 @@ func (e *Engine) Files(ctx context.Context, sessionID string, request model.File
 		if request.Destination == "" {
 			return result, model.Errorf("INVALID_ARGUMENT", "rename destination is required")
 		}
-		err = files.Rename(ctx, request.Path, request.Destination)
+		err = files.Rename(ctx, request.Path, request.Destination, request.Overwrite)
 	case "rm":
 		if !request.Confirm {
 			return result, model.Errorf("CONFIRM_REQUIRED", "deletion requires confirm=true")
@@ -159,9 +159,12 @@ func (e *Engine) transfer(managed *managedSession, request model.FileRequest) (m
 // upload copies the local path to the remote destination. A directory is
 // accepted only with recursive=true and its contents mirror the destination.
 func (e *Engine) upload(ctx context.Context, files model.Files, running *runningOperation, request model.FileRequest) error {
-	info, err := os.Stat(request.LocalPath)
+	info, err := os.Lstat(request.LocalPath)
 	if err != nil {
 		return fmt.Errorf("stat upload source: %w", err)
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return model.Errorf("INVALID_ARGUMENT", "upload source %s is a symbolic link; upload regular files or directories only", request.LocalPath)
 	}
 	if info.IsDir() {
 		if !request.Recursive {
@@ -197,29 +200,38 @@ type uploadEntry struct {
 }
 
 func (e *Engine) uploadDirectory(ctx context.Context, files model.Files, running *runningOperation, request model.FileRequest) error {
-	root, err := prepareRemoteRoot(ctx, files, request.Path)
+	// Validate the entire local tree before any remote directory is created.
+	entries, total, err := collectUploadTree(request.LocalPath, path.Clean(request.Path))
 	if err != nil {
 		return err
 	}
-	entries, total, err := collectUploadTree(request.LocalPath, root)
+	root, created, err := prepareRemoteRoot(ctx, files, request.Path)
 	if err != nil {
 		return err
 	}
 	running.mu.Lock()
 	running.snapshot.Total = total
 	running.mu.Unlock()
+	cleanup := func() {
+		if created {
+			_ = files.Remove(context.WithoutCancel(ctx), root, true)
+		}
+	}
 	var base int64
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
+			cleanup()
 			return err
 		}
 		if entry.directory {
 			if err := ensureRemoteDirectory(ctx, files, entry.remotePath); err != nil {
+				cleanup()
 				return err
 			}
 			continue
 		}
 		if err := e.uploadFile(ctx, files, running, entry.localPath, entry.remotePath, request.Overwrite, base, entry.size); err != nil {
+			cleanup()
 			return err
 		}
 		base += entry.size
@@ -279,21 +291,24 @@ func statRemote(ctx context.Context, files model.Files, remotePath string) (mode
 }
 
 // prepareRemoteRoot validates the destination through the file transport and
-// creates it when absent. It returns the cleaned absolute path for joins.
-func prepareRemoteRoot(ctx context.Context, files model.Files, raw string) (string, error) {
+// creates it when absent. It returns the cleaned absolute path and whether
+// this call created the root.
+func prepareRemoteRoot(ctx context.Context, files model.Files, raw string) (string, bool, error) {
 	info, exists, err := statRemote(ctx, files, raw)
 	switch {
 	case err != nil:
-		return "", err
+		return "", false, err
+	case exists && info.Symlink:
+		return "", false, model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", raw)
 	case exists && !info.Directory:
-		return "", model.Errorf("INVALID_ARGUMENT", "remote path %s exists and is not a directory", raw)
+		return "", false, model.Errorf("INVALID_ARGUMENT", "remote path %s exists and is not a directory", raw)
 	case exists:
-		return path.Clean(raw), nil
+		return path.Clean(raw), false, nil
 	default:
 		if err := files.Mkdir(ctx, raw); err != nil {
-			return "", err
+			return "", false, err
 		}
-		return path.Clean(raw), nil
+		return path.Clean(raw), true, nil
 	}
 }
 
@@ -302,6 +317,8 @@ func ensureRemoteDirectory(ctx context.Context, files model.Files, remotePath st
 	switch {
 	case err != nil:
 		return err
+	case exists && info.Symlink:
+		return model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", remotePath)
 	case exists && info.Directory:
 		return nil
 	case exists:
@@ -322,6 +339,9 @@ func (e *Engine) download(ctx context.Context, files model.Files, running *runni
 	info, err := files.Stat(ctx, request.Path)
 	if err != nil {
 		return err
+	}
+	if info.Symlink {
+		return model.Errorf("INVALID_ARGUMENT", "download source %s is a symbolic link; refusing to follow it", request.Path)
 	}
 	if info.Directory {
 		if !request.Recursive {
@@ -449,6 +469,9 @@ func collectRemoteTree(ctx context.Context, files model.Files, remoteDir, relDir
 			rel = relDir + "/" + name
 		}
 		remote := joinRemote(remoteDir, name)
+		if child.Symlink {
+			return tree, 0, model.Errorf("INVALID_ARGUMENT", "remote path %s is a symbolic link; refusing to follow it", remote)
+		}
 		if child.Directory {
 			tree.directories = append(tree.directories, rel)
 			subtree, subTotal, err := collectRemoteTree(ctx, files, remote, rel)

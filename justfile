@@ -59,12 +59,12 @@ build:
 install:
     CGO_ENABLED=0 go install ./cmd/jump
 
-# Install systemd user units and start the control socket.
+# Install and start the shared CLI and HTTP MCP daemon.
 units:
     mkdir -p ~/.config/systemd/user
-    install -m 644 packaging/systemd/user/jumpover-daemon.socket packaging/systemd/user/jumpover-daemon.service ~/.config/systemd/user/
+    install -m 644 packaging/systemd/user/jumpover-daemon.service ~/.config/systemd/user/
     systemctl --user daemon-reload
-    systemctl --user enable --now jumpover-daemon.socket
+    systemctl --user enable --now jumpover-daemon.service
 
 # Run the full local verification path.
 check: fmt-check lint test build

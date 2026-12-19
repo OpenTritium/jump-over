@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
@@ -55,7 +53,7 @@ type sessionsOut struct {
 }
 
 type runIn struct {
-	Session   string `json:"session" jsonschema:"Session id (or '-' for the only live session)."`
+	sessionRef
 	Command   string `json:"command" jsonschema:"Exact shell command; quoting is preserved verbatim."`
 	RequestID string `json:"request_id,omitempty" jsonschema:"Stable id so retries are idempotent."`
 	WaitMS    int64  `json:"wait_ms,omitempty" jsonschema:"Bounded wait in ms; default 15000. Expiry returns a running handle, it does not stop execution."`
@@ -66,7 +64,7 @@ type operationOut struct {
 }
 
 type inputIn struct {
-	Session string `json:"session" jsonschema:"Session id."`
+	sessionRef
 	Data    string `json:"data" jsonschema:"Bytes to write to the terminal."`
 	Newline bool   `json:"newline,omitempty" jsonschema:"Append a newline after the data."`
 }
@@ -80,30 +78,30 @@ type interruptOut struct {
 }
 
 type readIn struct {
-	Session     string `json:"session" jsonschema:"Session id."`
+	sessionRef
 	OperationID string `json:"operation_id,omitempty" jsonschema:"Operation id; defaults to the latest operation."`
 	WaitMS      int64  `json:"wait_ms,omitempty" jsonschema:"Bounded wait in ms before returning (may return a running handle)."`
 }
 
 type waitIn struct {
-	Session     string `json:"session" jsonschema:"Session id."`
+	sessionRef
 	OperationID string `json:"operation_id" jsonschema:"Operation id to wait for."`
 	TimeoutMS   int64  `json:"timeout_ms,omitempty" jsonschema:"Bounded wait in ms; default 30000. Expiry returns a running handle."`
 }
 
 type cancelIn struct {
-	Session     string `json:"session" jsonschema:"Session id."`
+	sessionRef
 	OperationID string `json:"operation_id" jsonschema:"Operation id to cancel (works for commands and transfers)."`
 }
 
 type filesIn struct {
-	Session     string `json:"session" jsonschema:"Session id (or '-' for the only live session)."`
+	sessionRef
 	Action      string `json:"action" jsonschema:"One of: ls, stat, get, put, mkdir, mv, rm."`
 	Path        string `json:"path" jsonschema:"Absolute remote path (inside the asset's SFTP virtual root)."`
 	Destination string `json:"destination,omitempty" jsonschema:"mv only: absolute remote destination path inside the asset's SFTP virtual root."`
-	LocalPath   string `json:"local_path,omitempty" jsonschema:"get/put only: absolute path on the machine running the daemon."`
-	Overwrite   bool   `json:"overwrite,omitempty" jsonschema:"Explicitly allow replacing an existing file (never implicit)."`
-	Recursive   bool   `json:"recursive,omitempty" jsonschema:"get/put: copy a directory tree by mirroring contents; rm: delete a non-empty directory."`
+	LocalPath   string `json:"local_path,omitempty" jsonschema:"get/put only: absolute path on the machine running JumpOver."`
+	Overwrite   bool   `json:"overwrite,omitempty" jsonschema:"Explicitly allow replacing an existing file for put/get, or mv where the transport supports atomic replacement (never implicit)."`
+	Recursive   bool   `json:"recursive,omitempty" jsonschema:"get/put: copy a directory tree by mirroring contents. rm: required to delete any directory, including an empty one, and its contents."`
 	Confirm     bool   `json:"confirm,omitempty" jsonschema:"Required true for rm."`
 	WaitMS      int64  `json:"wait_ms,omitempty" jsonschema:"Bounded wait for transfers in ms; default 5000."`
 }
@@ -113,10 +111,10 @@ type filesOut struct {
 }
 
 type watchIn struct {
-	Session  string `json:"session" jsonschema:"Session id (or '-' for the only live session)."`
-	After    uint64 `json:"after,omitempty" jsonschema:"Resume after this event sequence number."`
-	Types    string `json:"types,omitempty" jsonschema:"Comma-separated event types to include."`
-	UntilOp  string `json:"until_operation,omitempty" jsonschema:"Stop after this operation reaches a terminal state."`
+	sessionRef
+	After    uint64 `json:"after,omitempty" jsonschema:"Resume after this event sequence number. Defaults to 0, which replays retained history; pass a known cursor to follow only newer events."`
+	Types    string `json:"types,omitempty" jsonschema:"Comma-separated event types to include. Filters event type only and does not restrict which operations are replayed."`
+	UntilOp  string `json:"until_operation,omitempty" jsonschema:"Stop after this operation reaches a terminal state. Does not filter out events committed before it; prefer read/wait for one operation, or pass after to avoid old output."`
 	MaxMS    int64  `json:"max_ms,omitempty" jsonschema:"Maximum stream duration in ms; default 30000."`
 	MaxCount int64  `json:"max_count,omitempty" jsonschema:"Stop after emitting this many events."`
 }
@@ -154,9 +152,9 @@ func (s *serverAdapter) register(server *mcp.Server) {
 		if profile == "" {
 			profile = "default"
 		}
-		var st model.AuthStatus
-		if err := s.call(ctx, "GET", "/v1/auth/"+url.PathEscape(profile), nil, &st); err != nil {
-			return nil, authStatusOut{}, err
+		st, err := s.gateway.Status(ctx, profile)
+		if err != nil {
+			return nil, authStatusOut{}, toolError(err)
 		}
 		return text(authStatusOut{Status: st})
 	})
@@ -169,17 +167,16 @@ func (s *serverAdapter) register(server *mcp.Server) {
 		if profile == "" {
 			profile = "default"
 		}
-		path := "/v1/assets?profile=" + url.QueryEscape(profile) + "&search=" + url.QueryEscape(in.Search)
-		var assets []model.Asset
-		if err := s.call(ctx, "GET", path, nil, &assets); err != nil {
-			return nil, assetsOut{}, err
+		assets, err := s.gateway.Assets(ctx, profile, in.Search)
+		if err != nil {
+			return nil, assetsOut{}, toolError(err)
 		}
 		return text(assetsOut{Assets: assets})
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        toolOpen,
-		Description: "Open a persistent shell session on an asset. The session keeps cd/export/su across run calls. Use previous_session after a context reset.",
+		Description: "Open a persistent shell on an asset. " + s.lifetime + " Use previous_session after a context reset.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in openIn) (*mcp.CallToolResult, openOut, error) {
 		body := model.OpenRequest{
 			Profile:           in.Profile,
@@ -193,20 +190,20 @@ func (s *serverAdapter) register(server *mcp.Server) {
 		if body.Asset == "" {
 			return nil, openOut{}, fmt.Errorf("invalid arguments: asset is required")
 		}
-		var sess model.Session
-		if err := s.call(ctx, "POST", "/v1/sessions", body, &sess); err != nil {
-			return nil, openOut{}, err
+		sess, err := s.sessions.Open(ctx, body)
+		if err != nil {
+			return nil, openOut{}, toolError(err)
 		}
 		return text(openOut{Session: sess})
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        toolSessions,
-		Description: "List sessions known to the daemon.",
+		Description: "List sessions. " + s.lifetime,
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in sessionsIn) (*mcp.CallToolResult, sessionsOut, error) {
-		var sessions []model.Session
-		if err := s.call(ctx, "GET", "/v1/sessions", nil, &sessions); err != nil {
-			return nil, sessionsOut{}, err
+		sessions, err := s.sessions.Sessions()
+		if err != nil {
+			return nil, sessionsOut{}, toolError(err)
 		}
 		if in.State != "" {
 			filtered := make([]model.Session, 0, len(sessions))
@@ -220,112 +217,98 @@ func (s *serverAdapter) register(server *mcp.Server) {
 		return text(sessionsOut{Sessions: sessions})
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addSessionTool(server, s.sessions, &mcp.Tool{
 		Name:        toolStatus,
 		Description: "Show one session's detailed status including shell context and any reset notice.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in sessionRef) (*mcp.CallToolResult, sessionOut, error) {
-		var sess model.Session
-		if err := s.call(ctx, "GET", "/v1/sessions/"+url.PathEscape(in.Session), nil, &sess); err != nil {
-			return nil, sessionOut{}, err
+	}, func(ctx context.Context, id string, _ sessionRef) (*mcp.CallToolResult, sessionOut, error) {
+		sess, err := s.sessions.Session(id)
+		if err != nil {
+			return nil, sessionOut{}, toolError(err)
 		}
 		return text(sessionOut{Session: sess})
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addSessionTool(server, s.sessions, &mcp.Tool{
 		Name:        toolClose,
 		Description: "Close a session. Immutable history stays with the old id; open a new session for further work.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in sessionRef) (*mcp.CallToolResult, sessionOut, error) {
-		var sess model.Session
-		if err := s.call(ctx, "DELETE", "/v1/sessions/"+url.PathEscape(in.Session), nil, &sess); err != nil {
-			return nil, sessionOut{}, err
+	}, func(ctx context.Context, id string, _ sessionRef) (*mcp.CallToolResult, sessionOut, error) {
+		sess, err := s.sessions.CloseSession(id)
+		if err != nil {
+			return nil, sessionOut{}, toolError(err)
 		}
 		return text(sessionOut{Session: sess})
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addSessionTool(server, s.sessions, &mcp.Tool{
 		Name:        toolRun,
-		Description: "Run one shell command in a persistent shell. Inline Kitty, iTerm2 and Sixel graphics are returned as images. Use wait/read for unfinished operations. If the outcome is unknown, check read/wait instead of re-running.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in runIn) (*mcp.CallToolResult, operationOut, error) {
+		Description: "Run one shell command in a persistent shell. Inline Kitty, iTerm2 and Sixel graphics are returned as images. Non-zero remote exits are returned as normal tool results with state/exit_code; inspect those fields rather than relying on MCP isError. Use wait/read for unfinished operations. If the outcome is unknown, check read/wait instead of re-running.",
+	}, func(ctx context.Context, id string, in runIn) (*mcp.CallToolResult, operationOut, error) {
 		if in.Command == "" {
 			return nil, operationOut{}, fmt.Errorf("invalid arguments: command is required")
 		}
 		body := model.RunRequest{Command: in.Command, RequestID: in.RequestID, WaitMS: orDefaultInt64(in.WaitMS, 15000)}
-		var op model.Operation
-		if err := s.call(ctx, "POST", "/v1/sessions/"+url.PathEscape(in.Session)+"/run", body, &op); err != nil {
-			return nil, operationOut{}, err
+		op, err := s.sessions.Run(ctx, id, body)
+		if err != nil {
+			return nil, operationOut{}, toolError(err)
 		}
 		return s.operationResult(ctx, op)
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addSessionTool(server, s.sessions, &mcp.Tool{
 		Name:        toolInput,
 		Description: "Send raw bytes to a session terminal (interactive prompts, Ctrl sequences).",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in inputIn) (*mcp.CallToolResult, inputOut, error) {
+	}, func(ctx context.Context, id string, in inputIn) (*mcp.CallToolResult, inputOut, error) {
 		body := model.InputRequest{Data: in.Data, Newline: in.Newline}
-		var sess model.Session
-		if err := s.call(ctx, "POST", "/v1/sessions/"+url.PathEscape(in.Session)+"/input", body, &sess); err != nil {
-			return nil, inputOut{}, err
+		sess, err := s.sessions.Input(id, body)
+		if err != nil {
+			return nil, inputOut{}, toolError(err)
 		}
 		return text(inputOut{Session: sess})
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addSessionTool(server, s.sessions, &mcp.Tool{
 		Name:        toolInterrupt,
 		Description: "Send interrupt intent (Ctrl-C) to a session's foreground work; observe the result with read/wait.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in sessionRef) (*mcp.CallToolResult, interruptOut, error) {
-		var sess model.Session
-		if err := s.call(ctx, "POST", "/v1/sessions/"+url.PathEscape(in.Session)+"/interrupt", nil, &sess); err != nil {
-			return nil, interruptOut{}, err
+	}, func(ctx context.Context, id string, _ sessionRef) (*mcp.CallToolResult, interruptOut, error) {
+		sess, err := s.sessions.Interrupt(id)
+		if err != nil {
+			return nil, interruptOut{}, toolError(err)
 		}
 		return text(interruptOut{Session: sess})
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addSessionTool(server, s.sessions, &mcp.Tool{
 		Name:        toolRead,
-		Description: "Read one operation's output, inline images, exit code and shell context; optional bounded wait.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in readIn) (*mcp.CallToolResult, operationOut, error) {
-		opID := in.OperationID
-		if opID == "" {
-			latest, err := s.client.LatestOperationID(ctx, in.Session)
-			if err != nil {
-				return nil, operationOut{}, err
-			}
-			opID = latest
-		}
-		op, err := s.waitOperation(ctx, in.Session, opID, in.WaitMS)
-		if err != nil {
-			return nil, operationOut{}, err
-		}
-		return s.operationResult(ctx, *op)
+		Description: "Read one operation's output, inline images, exit code and shell context; optional bounded wait. Non-zero remote exits are normal results with state/exit_code, not MCP errors. Prefer read/wait over watch when waiting for a single operation.",
+	}, func(ctx context.Context, id string, in readIn) (*mcp.CallToolResult, operationOut, error) {
+		return s.waitOperation(ctx, id, in.OperationID, in.WaitMS)
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addSessionTool(server, s.sessions, &mcp.Tool{
 		Name:        toolWait,
-		Description: "Bounded wait for one operation to finish. Expiry returns the still-running handle: waiting longer is fine, do not assume failure.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in waitIn) (*mcp.CallToolResult, operationOut, error) {
-		op, err := s.waitOperation(ctx, in.Session, in.OperationID, orDefaultInt64(in.TimeoutMS, 30000))
-		if err != nil {
-			return nil, operationOut{}, err
+		Description: "Bounded wait for one operation to finish. Expiry returns the still-running handle: waiting longer is fine, do not assume failure. Non-zero remote exits are normal results with state/exit_code, not MCP errors.",
+	}, func(ctx context.Context, id string, in waitIn) (*mcp.CallToolResult, operationOut, error) {
+		if in.OperationID == "" {
+			return nil, operationOut{}, model.Errorf("INVALID_ARGUMENT", "operation_id is required")
 		}
-		return s.operationResult(ctx, *op)
+		return s.waitOperation(ctx, id, in.OperationID, orDefaultInt64(in.TimeoutMS, 30000))
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addSessionTool(server, s.sessions, &mcp.Tool{
 		Name:        toolCancel,
-		Description: "Cancel a running operation, including file transfers.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in cancelIn) (*mcp.CallToolResult, operationOut, error) {
-		var op model.Operation
-		path := "/v1/sessions/" + url.PathEscape(in.Session) + "/operations/" + url.PathEscape(in.OperationID) + "/cancel"
-		if err := s.call(ctx, "POST", path, nil, &op); err != nil {
-			return nil, operationOut{}, err
+		Description: "Request cancellation of a running operation, including file transfers. Cancellation is asynchronous: the returned operation may still be running and carries a notice. Wait with read/wait until it reaches a terminal state before reusing the session.",
+	}, func(ctx context.Context, id string, in cancelIn) (*mcp.CallToolResult, operationOut, error) {
+		op, err := s.sessions.Cancel(id, in.OperationID)
+		if err != nil {
+			return nil, operationOut{}, toolError(err)
 		}
 		return s.operationResult(ctx, op)
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addSessionTool(server, s.sessions, &mcp.Tool{
 		Name:        toolFiles,
-		Description: "File operations on the asset via SFTP: ls, stat, get, put, mkdir, mv, rm. get/put transfer between the asset and the machine running the daemon (local_path must be absolute there). Directories require recursive=true; rm requires confirm=true; overwrites require overwrite=true.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in filesIn) (*mcp.CallToolResult, filesOut, error) {
+		Description: "File operations on the asset via SFTP: ls, stat, get, put, mkdir, mv, rm. get/put transfer between the asset and the machine running JumpOver (local_path must be absolute there). Directory get/put and deleting any directory require recursive=true; rm requires confirm=true; replacing an existing file requires overwrite=true. Symbolic links are rejected rather than followed.",
+	}, func(ctx context.Context, id string, in filesIn) (*mcp.CallToolResult, filesOut, error) {
 		switch in.Action {
 		case "ls", "stat", "get", "put", "mkdir", "mv", "rm":
 		default:
@@ -335,7 +318,7 @@ func (s *serverAdapter) register(server *mcp.Server) {
 			return nil, filesOut{}, fmt.Errorf("invalid arguments: rm requires confirm=true")
 		}
 		if (in.Action == "get" || in.Action == "put") && in.LocalPath == "" {
-			return nil, filesOut{}, fmt.Errorf("invalid arguments: %s requires local_path (absolute, on the daemon machine)", in.Action)
+			return nil, filesOut{}, fmt.Errorf("invalid arguments: %s requires local_path (absolute, on the JumpOver machine)", in.Action)
 		}
 		body := model.FileRequest{
 			Action:      in.Action,
@@ -347,9 +330,9 @@ func (s *serverAdapter) register(server *mcp.Server) {
 			Confirm:     in.Confirm,
 			WaitMS:      orDefaultInt64(in.WaitMS, 5000),
 		}
-		var res model.FileResult
-		if err := s.call(ctx, "POST", "/v1/sessions/"+url.PathEscape(in.Session)+"/files", body, &res); err != nil {
-			return nil, filesOut{}, err
+		res, err := s.sessions.Files(ctx, id, body)
+		if err != nil {
+			return nil, filesOut{}, toolError(err)
 		}
 		if err := transferFailure(res.Operation); err != nil {
 			return nil, filesOut{}, err
@@ -357,12 +340,10 @@ func (s *serverAdapter) register(server *mcp.Server) {
 		return text(filesOut{Result: res})
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addSessionTool(server, s.sessions, &mcp.Tool{
 		Name:        toolWatch,
-		Description: "Collect recent session events (bounded). Use until_operation to wait for a background task's terminal event; a timeout with no terminal event is not an execution failure.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in watchIn) (*mcp.CallToolResult, watchOut, error) {
-		return s.watch(ctx, in)
-	})
+		Description: "Collect retained session events and follow new ones (bounded). Without after, replay starts at retained history cursor 0; until_operation only stops at that operation's terminal event and does not filter older events. Prefer read/wait to wait for a single operation; when following a background task, pass after to avoid replaying old output. A timeout with no terminal event is not an execution failure.",
+	}, s.watch)
 }
 
 // transferFailure turns a terminal transfer failure into a tool error so the
@@ -391,28 +372,50 @@ type sessionRef struct {
 	Session string `json:"session" jsonschema:"Session id, or '-' for the only live session."`
 }
 
+func (r sessionRef) resolve(sessions sessionEngine) (string, error) {
+	if r.Session == "-" {
+		return sessions.OnlyLiveSession()
+	}
+	return r.Session, nil
+}
+
+// Resolve once per call so a concurrent close or open cannot retarget a wait.
+func addSessionTool[In interface {
+	resolve(sessionEngine) (string, error)
+}, Out any](
+	server *mcp.Server, sessions sessionEngine, tool *mcp.Tool,
+	handle func(context.Context, string, In) (*mcp.CallToolResult, Out, error),
+) {
+	mcp.AddTool(server, tool, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
+		id, err := in.resolve(sessions)
+		if err != nil {
+			var zero Out
+			return nil, zero, toolError(err)
+		}
+		return handle(ctx, id, in)
+	})
+}
+
 // sessionOut is the shared single-session output.
 type sessionOut struct {
 	Session model.Session `json:"session"`
 }
 
 // waitOperation reads one operation with an optional bounded server-side wait.
-func (s *serverAdapter) waitOperation(ctx context.Context, session, opID string, waitMS int64) (*model.Operation, error) {
-	path := "/v1/sessions/" + url.PathEscape(session) + "/operations/" + url.PathEscape(opID)
-	if waitMS > 0 {
-		path += "?wait_ms=" + strconv.FormatInt(waitMS, 10)
+func (s *serverAdapter) waitOperation(ctx context.Context, session, opID string, waitMS int64) (*mcp.CallToolResult, operationOut, error) {
+	if waitMS < 0 || waitMS > model.MaxWaitMS {
+		return nil, operationOut{}, model.Errorf("INVALID_ARGUMENT", "wait_ms must be between 0 and %d milliseconds", model.MaxWaitMS)
 	}
-	var op model.Operation
-	if err := s.call(ctx, "GET", path, nil, &op); err != nil {
-		return nil, err
+	op, err := s.sessions.Wait(ctx, session, opID, time.Duration(waitMS)*time.Millisecond)
+	if err != nil {
+		return nil, operationOut{}, toolError(err)
 	}
-	return &op, nil
+	return s.operationResult(ctx, op)
 }
 
 // watch streams events until until_operation goes terminal, the event budget
-// is spent, or max_ms elapses. It never ties the tool lifetime to the daemon
-// stream beyond those bounds.
-func (s *serverAdapter) watch(ctx context.Context, in watchIn) (*mcp.CallToolResult, watchOut, error) {
+// is spent, or max_ms elapses.
+func (s *serverAdapter) watch(ctx context.Context, id string, in watchIn) (*mcp.CallToolResult, watchOut, error) {
 	out := watchOut{Events: []model.Event{}}
 	budget := int64(30000)
 	if in.MaxMS > 0 {
@@ -429,7 +432,7 @@ func (s *serverAdapter) watch(ctx context.Context, in watchIn) (*mcp.CallToolRes
 			}
 		}
 	}
-	err := s.client.Watch(deadline, in.Session, in.After, func(ev model.Event) error {
+	err := s.sessions.Watch(deadline, id, in.After, func(ev model.Event) error {
 		out.LastCursor = ev.Sequence
 		if types == nil || types[ev.Type] {
 			out.Events = append(out.Events, ev)
@@ -447,12 +450,12 @@ func (s *serverAdapter) watch(ctx context.Context, in watchIn) (*mcp.CallToolRes
 	case deadline.Err() != nil:
 		out.TimedOut = true
 	default:
-		return nil, watchOut{}, err
+		return nil, watchOut{}, toolError(err)
 	}
 	return s.watchResult(ctx, out)
 }
 
-// errWatchDone stops the daemon stream from inside the callback.
+// errWatchDone stops the stream from inside the callback.
 var errWatchDone = fmt.Errorf("watch: stop condition reached")
 
 func orDefaultInt64(v, d int64) int64 {

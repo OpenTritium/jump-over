@@ -3,11 +3,13 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"syscall"
 
 	"github.com/OpenTritium/jump-over/internal/config"
-	"github.com/OpenTritium/jump-over/internal/mcpserve"
+	"github.com/OpenTritium/jump-over/internal/jms"
 	"github.com/OpenTritium/jump-over/internal/rpc"
 )
 
@@ -35,18 +37,6 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 	if parsed.help {
 		return exitSuccess, nil
 	}
-	if parsed.serveCmd != nil {
-		// MCP serve never emits CLI JSON envelopes on stdout; the stdio
-		// transport owns stdout.
-		cfg, err := config.New(parsed.stateDir)
-		if err != nil {
-			return exitFailure, fmt.Errorf("invalid state directory: %w", err)
-		}
-		if err := mcpserve.Run(ctx, cfg, parsed.serveCmd.StateDirOverride); err != nil {
-			return exitFailure, err
-		}
-		return exitSuccess, nil
-	}
 	if parsed.run == nil {
 		return exitUsage, fmt.Errorf("no command selected")
 	}
@@ -57,11 +47,24 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 	env := &cmdEnv{
 		ctx:    ctx,
 		cfg:    cfg,
-		client: rpc.NewClient(cfg),
 		stdout: stdout,
 		stderr: stderr,
 		json:   parsed.json,
 		quiet:  parsed.quiet,
+	}
+	if parsed.runName != "spawn" && parsed.runName != "daemon" {
+		env.client = rpc.NewClient(cfg)
+	}
+	switch parsed.runName {
+	case "login", "auth status", "auth logout":
+		// Keep a pending challenge with the same owner for the whole invocation.
+		if _, err := env.client.Health(ctx); errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
+			env.localAuth, err = jms.New(cfg)
+			if err != nil {
+				return exitFailure, err
+			}
+			defer env.localAuth.Close()
+		}
 	}
 	if err := parsed.run(env); err != nil {
 		return classify(err)
@@ -70,13 +73,14 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) (int, err
 }
 
 type cmdEnv struct {
-	ctx    context.Context
-	cfg    config.Config
-	client *rpc.Client
-	stdout io.Writer
-	stderr io.Writer
-	json   bool
-	quiet  bool
+	ctx       context.Context
+	cfg       config.Config
+	client    *rpc.Client
+	localAuth *jms.Manager
+	stdout    io.Writer
+	stderr    io.Writer
+	json      bool
+	quiet     bool
 }
 
 // emit writes the structured (or human) representation of a value. Structured

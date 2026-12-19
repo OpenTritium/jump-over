@@ -116,7 +116,7 @@ func (s *serverAdapter) extractOperation(ctx context.Context, op *model.Operatio
 		images.extract(&op.Output)
 		return
 	}
-	// The daemon keeps only the first and last 8 KiB in an operation. Never
+	// The engine keeps only the first and last 8 KiB in an operation. Never
 	// decode a preview spliced through the middle of an image. Replay only
 	// retained output for this operation, never the command itself.
 	if images.decoded >= 2*maxImages || (!strings.Contains(op.Output, kittyStart) &&
@@ -126,7 +126,7 @@ func (s *serverAdapter) extractOperation(ctx context.Context, op *model.Operatio
 	}
 	var output strings.Builder
 	var missing, tooLarge bool
-	err := s.client.EventPages(ctx, op.SessionID, func(page model.EventPage) bool {
+	err := s.sessions.EventPages(ctx, op.SessionID, func(page model.EventPage) bool {
 		if page.Gap {
 			missing = true
 		}

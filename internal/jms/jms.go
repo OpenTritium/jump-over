@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,7 @@ type Manager struct {
 	mu       sync.Mutex
 	profiles map[string]*profile
 	secrets  secretStore
+	readOnly bool
 }
 
 type profile struct {
@@ -57,6 +59,7 @@ type profile struct {
 	verified time.Time
 	pending  *loginChallenge
 	notified string
+	source   os.FileInfo
 }
 
 type loginChallenge struct {
@@ -68,9 +71,27 @@ type loginChallenge struct {
 	captchaPath  string
 	mfaTypes     []string
 	stage        string
+	attempt      *profile
 }
 
 func New(cfg config.Config) (*Manager, error) { return newManager(cfg, systemSecrets{}) }
+
+// NewReader follows atomic profile replacements from the local login owner.
+// Spawned hosts do not race each other to renew credentials or prompt for MFA.
+func NewReader(cfg config.Config) *Manager {
+	return &Manager{cfg: cfg, profiles: make(map[string]*profile), readOnly: true}
+}
+
+// Close releases private challenges after the process has stopped serving.
+func (m *Manager) Close() {
+	for _, p := range m.profiles {
+		p.client.CloseIdleConnections()
+		if p.pending != nil {
+			p.pending.discard()
+			p.pending = nil
+		}
+	}
+}
 
 func newManager(cfg config.Config, secrets secretStore) (*Manager, error) {
 	if err := cfg.Prepare(); err != nil {
@@ -108,13 +129,32 @@ func (m *Manager) makeProfile(data profileData) (*profile, error) {
 	return &profile{data: data, base: base, client: client}, nil
 }
 
+// replaceCookies atomically swaps the profile onto the cookie set produced by
+// a verified login attempt so stale cookies cannot survive in the jar.
+func (p *profile) replaceCookies(cookies []*http.Cookie) error {
+	jar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+	if err != nil {
+		return err
+	}
+	jar.SetCookies(p.base, cookies)
+	p.client.CloseIdleConnections()
+	p.client.Jar = jar
+	p.data.Cookies = cookies
+	return nil
+}
+
 func (m *Manager) get(name string) (*profile, error) {
 	if name == "" {
 		name = "default"
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.readOnly {
+		if err := m.refresh(name); err != nil {
+			return nil, err
+		}
+	}
 	p := m.profiles[name]
-	m.mu.Unlock()
 	if p == nil {
 		return nil, model.Errorf("AUTH_REQUIRED", "profile %q is not logged in; run jump login locally", name)
 	}
@@ -127,6 +167,9 @@ func credentialName(p *profile) string {
 }
 
 func (m *Manager) Login(ctx context.Context, request model.LoginRequest) (model.AuthStatus, error) {
+	if m.readOnly {
+		return model.AuthStatus{}, model.Errorf("AUTH_REQUIRED", "run jump login locally")
+	}
 	if request.Profile == "" {
 		request.Profile = "default"
 	}
@@ -161,7 +204,7 @@ func (m *Manager) Login(ctx context.Context, request model.LoginRequest) (model.
 		p.data.OrgID = request.OrgID
 	}
 	if request.Password != "" && p.pending != nil && request.Captcha == "" && request.MFAType == "" && request.MFACode == "" {
-		p.pending.clearCaptcha()
+		p.pending.discard()
 		p.pending = nil
 	}
 	if p.pending == nil {
@@ -173,11 +216,18 @@ func (m *Manager) Login(ctx context.Context, request model.LoginRequest) (model.
 			return model.AuthStatus{}, model.Errorf("AUTH_REQUIRED", "enter your password with jump login locally")
 		}
 		p.verified = time.Time{}
-		p.pending = &loginChallenge{password: password, remember: request.Remember || p.data.Remembered}
+		challenge, err := m.newLoginChallenge(p, password, request.Remember || p.data.Remembered)
+		if err != nil {
+			return model.AuthStatus{}, err
+		}
+		p.pending = challenge
 	}
 	status, err := m.loginLocked(ctx, p, request)
 	if err != nil {
-		p.pending = nil
+		if p.pending != nil {
+			p.pending.discard()
+			p.pending = nil
+		}
 		var failure *model.Error
 		if errors.As(err, &failure) && failure.Code == "INVALID_CREDENTIALS" {
 			p.data.Blocked = true
@@ -213,7 +263,7 @@ func (m *Manager) authenticatedStatus(p *profile) model.AuthStatus {
 	return status
 }
 
-func (m *Manager) verifyLocked(ctx context.Context, p *profile) error {
+func (m *Manager) verifySessionLocked(ctx context.Context, p *profile) error {
 	response, body, err := m.request(ctx, p, http.MethodGet, sessionPath, nil, "")
 	if err != nil {
 		return err
@@ -236,6 +286,16 @@ func (m *Manager) verifyLocked(ctx context.Context, p *profile) error {
 		return model.Errorf("AUTH_REQUIRED", "server rejected the web login session")
 	}
 	p.verified = time.Now().UTC()
+	return nil
+}
+
+func (m *Manager) verifyLocked(ctx context.Context, p *profile) error {
+	if err := m.verifySessionLocked(ctx, p); err != nil {
+		return err
+	}
+	if m.readOnly {
+		return nil
+	}
 	return m.save(p)
 }
 
@@ -257,17 +317,24 @@ func (m *Manager) ensureWebLocked(ctx context.Context, p *profile) error {
 	if p.data.Blocked {
 		return model.Errorf("AUTH_REQUIRED", "the previous login was rejected; automatic re-login is paused until jump login succeeds")
 	}
-	if !p.data.Remembered {
+	if m.readOnly || !p.data.Remembered {
 		return err
 	}
 	password, keyErr := m.secrets.Get(keyringService, credentialName(p))
 	if keyErr != nil {
 		return model.Errorf("KEYRING_UNAVAILABLE", "saved password cannot be read; unlock your credential store or run jump login locally")
 	}
-	p.pending = &loginChallenge{password: password, remember: true}
+	challenge, challengeErr := m.newLoginChallenge(p, password, true)
+	if challengeErr != nil {
+		return challengeErr
+	}
+	p.pending = challenge
 	status, loginErr := m.loginLocked(ctx, p, model.LoginRequest{})
 	if loginErr != nil {
-		p.pending = nil
+		if p.pending != nil {
+			p.pending.discard()
+			p.pending = nil
+		}
 		if errors.As(loginErr, &failure) && failure.Code == "INVALID_CREDENTIALS" {
 			p.data.Blocked = true
 			_ = m.save(p)
@@ -283,6 +350,10 @@ func (m *Manager) ensureWebLocked(ctx context.Context, p *profile) error {
 func (m *Manager) Status(ctx context.Context, name string) (model.AuthStatus, error) {
 	p, err := m.get(name)
 	if err != nil {
+		var failure *model.Error
+		if !errors.As(err, &failure) || failure.Code != "AUTH_REQUIRED" {
+			return model.AuthStatus{}, err
+		}
 		return model.AuthStatus{Profile: name, State: "auth_required", CheckedAt: time.Now().UTC()}, nil
 	}
 	p.mu.Lock()
@@ -297,6 +368,9 @@ func (m *Manager) Status(ctx context.Context, name string) (model.AuthStatus, er
 }
 
 func (m *Manager) Logout(ctx context.Context, name string) error {
+	if m.readOnly {
+		return model.Errorf("PERMISSION_DENIED", "run jump auth logout locally")
+	}
 	p, err := m.get(name)
 	if err != nil {
 		return err
@@ -313,7 +387,7 @@ func (m *Manager) Logout(ctx context.Context, name string) error {
 	}
 	p.client.CloseIdleConnections()
 	if p.pending != nil {
-		p.pending.clearCaptcha()
+		p.pending.discard()
 	}
 	p.pending = nil
 	p.data.Cookies = nil
@@ -336,14 +410,19 @@ func (m *Manager) Maintain(ctx context.Context, notify func(string, *model.Error
 		case <-ticker.C:
 		}
 		m.mu.Lock()
-		profiles := make([]*profile, 0, len(m.profiles))
-		for _, p := range m.profiles {
-			profiles = append(profiles, p)
+		profiles := make([]string, 0, len(m.profiles))
+		for name := range m.profiles {
+			profiles = append(profiles, name)
 		}
 		m.mu.Unlock()
-		for _, p := range profiles {
+		for _, name := range profiles {
+			p, err := m.get(name)
+			if err != nil {
+				notify(name, model.PublicError(err))
+				continue
+			}
 			p.mu.Lock()
-			err := m.ensureWebLocked(ctx, p)
+			err = m.ensureWebLocked(ctx, p)
 			failure := (*model.Error)(nil)
 			if err != nil {
 				failure = model.PublicError(err)
@@ -354,7 +433,6 @@ func (m *Manager) Maintain(ctx context.Context, notify func(string, *model.Error
 			}
 			changed := code != "" && code != p.notified
 			p.notified = code
-			name := p.data.Name
 			p.mu.Unlock()
 			if changed {
 				notify(name, failure)

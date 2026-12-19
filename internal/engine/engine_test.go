@@ -164,6 +164,28 @@ func waitForText(t *testing.T, e *Engine, id, text string) {
 	}
 }
 
+func TestOnlyLiveSessionExcludesHistoryAndRejectsAmbiguity(t *testing.T) {
+	e := testEngine(t)
+	first := openTestShell(t, e, "")
+	second := openTestShell(t, e, "")
+	var failure *model.Error
+	if _, err := e.OnlyLiveSession(); !errors.As(err, &failure) || failure.Code != "AMBIGUOUS_SESSION" {
+		t.Fatalf("should require an explicit target with two open shells: %v", err)
+	}
+	if _, err := e.CloseSession(first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := e.OnlyLiveSession(); err != nil || id != second.ID {
+		t.Fatalf("the remaining shell was not selected: %q, %v", id, err)
+	}
+	if _, err := e.CloseSession(second.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.OnlyLiveSession(); !errors.As(err, &failure) || failure.Code != "NO_LIVE_SESSION" {
+		t.Fatalf("closed shells must not be selected: %v", err)
+	}
+}
+
 func TestPersistentContextAndExplicitReset(t *testing.T) {
 	e := testEngine(t)
 	first := openTestShell(t, e, "")
@@ -280,8 +302,12 @@ func TestInterruptReturnsShellToUsableState(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForText(t, e, session.ID, "cancellable")
-	if _, err := e.Cancel(session.ID, operation.ID); err != nil {
+	cancelReturned, err := e.Cancel(session.ID, operation.ID)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !cancelReturned.Terminal() && !strings.Contains(cancelReturned.Notice, "read/wait") {
+		t.Fatalf("running cancel result lacks async guidance: %+v", cancelReturned)
 	}
 	cancelled, err := e.Wait(t.Context(), session.ID, operation.ID, 3*time.Second)
 	if err != nil {
@@ -291,6 +317,76 @@ func TestInterruptReturnsShellToUsableState(t *testing.T) {
 		t.Fatalf("interruption did not complete: %+v", cancelled)
 	}
 	runTestCommand(t, e, session.ID, "printf reusable")
+}
+
+type blockingWriteTerminal struct {
+	started   chan struct{}
+	release   chan struct{}
+	closed    chan struct{}
+	startOnce sync.Once
+	closeOnce sync.Once
+}
+
+func (b *blockingWriteTerminal) Write(p []byte) (int, error) {
+	b.startOnce.Do(func() { close(b.started) })
+	select {
+	case <-b.release:
+		return len(p), nil
+	case <-b.closed:
+		return 0, io.ErrClosedPipe
+	}
+}
+
+func (b *blockingWriteTerminal) Read([]byte) (int, error) {
+	<-b.closed
+	return 0, io.EOF
+}
+
+func (b *blockingWriteTerminal) Resize(int, int) error { return nil }
+func (b *blockingWriteTerminal) Transport() string     { return "native" }
+func (b *blockingWriteTerminal) Close() error {
+	b.closeOnce.Do(func() { close(b.closed) })
+	return nil
+}
+
+func TestSubmitReleasesSessionLockDuringTerminalWrite(t *testing.T) {
+	e := testEngine(t)
+	session := model.Session{ID: "s_blocked_write", State: "open"}
+	if err := e.store.Commit(&session, nil, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	terminal := &blockingWriteTerminal{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+	managed := &managedSession{snapshot: session, terminal: terminal}
+	e.mu.Lock()
+	e.sessions[session.ID] = managed
+	e.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.submit(managed, model.RunRequest{Command: "printf blocked"}, "command")
+		done <- err
+	}()
+	select {
+	case <-terminal.started:
+	case <-time.After(time.Second):
+		t.Fatal("terminal write did not start")
+	}
+	if !managed.mu.TryLock() {
+		t.Fatal("submit held the session state lock while terminal.Write was blocked")
+	}
+	managed.mu.Unlock()
+	close(terminal.release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("submit did not finish after terminal write was released")
+	}
 }
 
 func TestShellCommandQuotesAndUnicode(t *testing.T) {

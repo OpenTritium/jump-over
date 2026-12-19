@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -39,7 +40,6 @@ var (
 // successful handshake under a lock shared across sessions.
 type hostKeyStore struct {
 	path string
-	mu   sync.Mutex
 }
 
 // verifier returns the handshake callback plus a persist function that writes
@@ -59,10 +59,13 @@ func (l *hostKeyStore) verifier() (ssh.HostKeyCallback, func() error, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("parse known_hosts: %w", err)
 	}
-	var (
-		pending []string
-		pendMu  sync.Mutex
-	)
+	type candidate struct {
+		hostname string
+		remote   net.Addr
+		key      ssh.PublicKey
+	}
+	var pending []candidate
+	var pendMu sync.Mutex
 	callback := func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 		err := base(hostname, remote, key)
 		if err == nil {
@@ -74,7 +77,7 @@ func (l *hostKeyStore) verifier() (ssh.HostKeyCallback, func() error, error) {
 			return fmt.Errorf("%w: pinned %v, offered %s for %s", errHostKeyMismatch, keyErr.Want, ssh.FingerprintSHA256(key), hostname)
 		case errors.As(err, &keyErr):
 			pendMu.Lock()
-			pending = append(pending, knownhosts.Line([]string{remote.String()}, key))
+			pending = append(pending, candidate{hostname, remote, key})
 			pendMu.Unlock()
 			return nil
 		default:
@@ -93,14 +96,30 @@ func (l *hostKeyStore) verifier() (ssh.HostKeyCallback, func() error, error) {
 		if len(lines) == 0 {
 			return nil
 		}
-		l.mu.Lock()
-		defer l.mu.Unlock()
 		file, err := os.OpenFile(l.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		if err != nil {
 			return fmt.Errorf("open known_hosts: %w", err)
 		}
 		defer file.Close()
-		for _, line := range lines {
+		// Independent spawn processes can both see the same host for the
+		// first time. Recheck the pin under a cross-process lock.
+		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+			return fmt.Errorf("lock known_hosts: %w", err)
+		}
+		current, err := knownhosts.New(l.path)
+		if err != nil {
+			return fmt.Errorf("parse known_hosts: %w", err)
+		}
+		for _, entry := range lines {
+			err := current(entry.hostname, entry.remote, entry.key)
+			if err == nil {
+				continue
+			}
+			var unknown *knownhosts.KeyError
+			if !errors.As(err, &unknown) || len(unknown.Want) != 0 {
+				return fmt.Errorf("%w: %s", errHostKeyMismatch, entry.hostname)
+			}
+			line := knownhosts.Line([]string{entry.remote.String()}, entry.key)
 			if _, err := file.WriteString(line + "\n"); err != nil {
 				return fmt.Errorf("record known_hosts entry: %w", err)
 			}

@@ -63,13 +63,15 @@ func (s *server) routes() http.Handler {
 	route(mux, "POST /v1/sessions/{id}/interrupt", func(r *http.Request) (any, error) {
 		return s.engine.Interrupt(r.PathValue("id"))
 	})
-	route(mux, "GET /v1/sessions/{id}/operations/{operation}", func(r *http.Request) (any, error) {
+	wait := func(r *http.Request) (any, error) {
 		wait, err := milliseconds(r, "wait_ms")
 		if err != nil {
 			return nil, err
 		}
 		return s.engine.Wait(r.Context(), r.PathValue("id"), r.PathValue("operation"), wait)
-	})
+	}
+	route(mux, "GET /v1/sessions/{id}/operations", wait)
+	route(mux, "GET /v1/sessions/{id}/operations/{operation}", wait)
 	route(mux, "POST /v1/sessions/{id}/operations/{operation}/cancel", func(r *http.Request) (any, error) {
 		return s.engine.Cancel(r.PathValue("id"), r.PathValue("operation"))
 	})
@@ -205,36 +207,11 @@ func (s *server) watch(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 	encoder := json.NewEncoder(w)
-	for {
-		wake := s.engine.Notifier()
-		page, err := s.engine.Events(id, after, 256)
-		if err != nil {
-			return
-		}
-		if page.Gap {
-			gap := model.Event{SessionID: id, Type: "stream.gap", Sequence: page.OldestCursor - 1, At: time.Now().UTC(), Error: model.Errorf("CURSOR_EXPIRED", "events before cursor %d have been reclaimed; retained output follows", page.OldestCursor)}
-			if err := encoder.Encode(gap); err != nil {
-				return
-			}
-		}
-		for _, event := range page.Events {
-			if err := encoder.Encode(event); err != nil {
-				return
-			}
-			after = event.Sequence
+	_ = s.engine.Watch(r.Context(), id, after, func(event model.Event) error {
+		if err := encoder.Encode(event); err != nil {
+			return err
 		}
 		flusher.Flush()
-		if len(page.Events) > 0 {
-			continue
-		}
-		session, err := s.engine.Session(id)
-		if err != nil || session.State == "closed" {
-			return
-		}
-		select {
-		case <-wake:
-		case <-r.Context().Done():
-			return
-		}
-	}
+		return nil
+	})
 }
